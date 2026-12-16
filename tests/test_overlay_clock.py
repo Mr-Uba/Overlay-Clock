@@ -151,6 +151,7 @@ class CornerQmlTests(unittest.TestCase):
         self.assertIn("MouseArea", qml)
         self.assertIn("clock.dragMoved", qml)
         self.assertIn("clock.customAnchors", qml)
+        self.assertIn("x: clock.dragOffsetX", qml)
 
     def test_layer_qml_custom_position(self):
         cfg = dict(oc.DEFAULT_CONFIG, position_mode="custom",
@@ -223,7 +224,11 @@ class ClockDragTests(unittest.TestCase):
             self.assertTrue(state.customAnchors)
             self.assertEqual(state.dragMarginLeft, 1920 - 12 - 340 - 100)
             self.assertEqual(state.dragMarginTop, 62)
+            self.assertEqual(state.dragOffsetX, -100)
+            self.assertEqual(state.dragOffsetY, 50)
             state.dragEnded()
+            self.assertEqual(state.dragOffsetX, 0)
+            self.assertEqual(state.dragOffsetY, 0)
             saved = oc.load_config(path)
             self.assertEqual(saved["position_mode"], "custom")
             self.assertEqual(saved["position_x"], 1920 - 12 - 340 - 100)

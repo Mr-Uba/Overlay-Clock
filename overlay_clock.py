@@ -237,6 +237,8 @@ class ClockState(QObject):
         self._drag_margin_top = 0
         self._drag_start = (0, 0)
         self._drag_moved = False
+        self._drag_offset_x = 0
+        self._drag_offset_y = 0
         self._cfg_provider = None
         self._drag_bounds = None  # (avail_w, avail_h, width, height)
         self._config_path = None
@@ -315,6 +317,37 @@ class ClockState(QObject):
     dragMarginTop = Property(int, get_drag_margin_top, set_drag_margin_top,
                              notify=dragMarginTopChanged)
 
+    # Visual drag feedback: KWin does not reposition an existing layer
+    # surface when anchors/margins change at runtime (verified live),
+    # so during a drag the pill content translates inside the surface
+    # and the saved position takes effect on release via restart.
+    dragOffsetXChanged = Signal()
+    dragOffsetYChanged = Signal()
+
+    def get_drag_offset_x(self):
+        return self._drag_offset_x
+
+    def set_drag_offset_x(self, value):
+        value = int(round(value))
+        if value != self._drag_offset_x:
+            self._drag_offset_x = value
+            self.dragOffsetXChanged.emit()
+
+    dragOffsetX = Property(int, get_drag_offset_x, set_drag_offset_x,
+                           notify=dragOffsetXChanged)
+
+    def get_drag_offset_y(self):
+        return self._drag_offset_y
+
+    def set_drag_offset_y(self, value):
+        value = int(round(value))
+        if value != self._drag_offset_y:
+            self._drag_offset_y = value
+            self.dragOffsetYChanged.emit()
+
+    dragOffsetY = Property(int, get_drag_offset_y, set_drag_offset_y,
+                           notify=dragOffsetYChanged)
+
     def set_drag_context(self, cfg_provider, avail_width, avail_height,
                          width, height):
         """Wire drag handling to the live config and output geometry."""
@@ -340,6 +373,8 @@ class ClockState(QObject):
             return  # treat as a click, not a drag
         self._drag_moved = True
         self.set_custom_anchors(True)
+        self.set_drag_offset_x(dx)
+        self.set_drag_offset_y(dy)
         x = self._drag_start[0] + dx
         y = self._drag_start[1] + dy
         if self._drag_bounds is not None:
@@ -353,6 +388,8 @@ class ClockState(QObject):
         if not self._drag_moved or self._cfg_provider is None:
             return
         self._drag_moved = False
+        self.set_drag_offset_x(0)
+        self.set_drag_offset_y(0)
         cfg = load_config(self._config_path)
         if (cfg.get("position_mode") == "custom"
                 and cfg.get("position_x") == self._drag_margin_left
@@ -611,22 +648,30 @@ __MARGINS__
     LayerShell.Window.keyboardInteractivity: LayerShell.Window.KeyboardInteractivityNone
     LayerShell.Window.activateOnShow: false
 
-    Rectangle {
+    Item {
         anchors.fill: parent
-        radius: 12
-        visible: clock.showBackground
-        color: Qt.rgba(0.05, 0.05, 0.08, Math.min(0.85, 0.30 + 0.80 * clock.opacity))
-        border.color: Qt.rgba(1, 1, 1, 0.35 * clock.opacity)
-        border.width: 1
-    }
+        transform: Translate {
+            x: clock.dragOffsetX
+            y: clock.dragOffsetY
+        }
 
-    Text {
-        anchors.centerIn: parent
-        text: clock.timeText
-        color: Qt.rgba(1, 1, 1, clock.opacity)
-        font.family: "monospace"
-        font.pixelSize: __FONT_SIZE__
-        font.bold: true
+        Rectangle {
+            anchors.fill: parent
+            radius: 12
+            visible: clock.showBackground
+            color: Qt.rgba(0.05, 0.05, 0.08, Math.min(0.85, 0.30 + 0.80 * clock.opacity))
+            border.color: Qt.rgba(1, 1, 1, 0.35 * clock.opacity)
+            border.width: 1
+        }
+
+        Text {
+            anchors.centerIn: parent
+            text: clock.timeText
+            color: Qt.rgba(1, 1, 1, clock.opacity)
+            font.family: "monospace"
+            font.pixelSize: __FONT_SIZE__
+            font.bold: true
+        }
     }
 
     MouseArea {

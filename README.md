@@ -66,8 +66,11 @@ screen. Values are clamped so the clock stays fully on-screen. The
 **Corner** mode (with its margin) remains the default. You can also
 drag the clock itself with the mouse (in both backends): turn
 click-through off, drag the clock, and on release it saves the
-dropped position as custom coordinates. Dragging is impossible
-while click-through is on, since clicks then pass through.
+dropped position as custom coordinates. On Wayland the pill follows
+the pointer during the drag as far as its surface allows and then
+settles at the dropped position when you release. Dragging is
+impossible while click-through is on, since clicks then pass
+through.
 
 ## How it works
 
