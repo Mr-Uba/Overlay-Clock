@@ -51,9 +51,10 @@ The clock checks the file every second:
   process automatically when changed (they are baked into the
   layer-shell surface at creation).
 
-Click-through makes mouse clicks pass through the clock. Keep it off
-if you want to interact with the clock surface; the tray and the
-`settings` command always work either way.
+Click-through is on by default, so mouse clicks pass through the
+clock to the windows below it. Turn it off in Settings if you want
+to interact with the clock surface; the tray and the `settings`
+command always work either way.
 
 ## How it works
 

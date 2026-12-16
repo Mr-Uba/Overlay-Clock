@@ -46,7 +46,7 @@ DEFAULT_CONFIG = {
     "font_size": 42,
     "use_24h": True,
     "show_seconds": True,
-    "click_through": False,
+    "click_through": True,
 }
 
 # Corner name -> (QML anchor flag expression, anchored edge names)

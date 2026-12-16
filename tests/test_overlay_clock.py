@@ -134,11 +134,16 @@ class CornerQmlTests(unittest.TestCase):
         self.assertIn("KeyboardInteractivityNone", qml)
         self.assertIn('"overlay-clock"', qml)
 
-    def test_layer_qml_default_is_not_click_through(self):
+    def test_layer_qml_default_is_click_through(self):
         qml = oc._layer_qml(dict(oc.DEFAULT_CONFIG))
-        self.assertNotIn("WindowTransparentForInput", qml)
+        self.assertIn("WindowTransparentForInput", qml)
         self.assertIn("margins.top: 12", qml)
         self.assertIn("margins.right: 12", qml)
+
+    def test_layer_qml_click_through_can_be_disabled(self):
+        cfg = dict(oc.DEFAULT_CONFIG, click_through=False)
+        qml = oc._layer_qml(cfg)
+        self.assertNotIn("WindowTransparentForInput", qml)
 
 
 class EstimateSizeTests(unittest.TestCase):
