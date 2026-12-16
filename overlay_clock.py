@@ -357,10 +357,27 @@ class LiveConfig(QObject):
             self._next_restart_at = now + backoff
 
 
+_CLOCK_LOCK = None  # QLockFile held by clock mode, see main()
+
+
+def _release_clock_lock():
+    global _CLOCK_LOCK
+    if _CLOCK_LOCK is not None:
+        try:
+            _CLOCK_LOCK.unlock()
+        except Exception:  # noqa: BLE001 - best effort before execve
+            pass
+        _CLOCK_LOCK = None
+
+
 def restart_self():
     print("overlay-clock: configuration change requires restart, restarting", flush=True)
     sys.stdout.flush()
     sys.stderr.flush()
+    # The lock file descriptor survives execve, so the fresh main()
+    # would see its own lock as held by a rival process and exit.
+    # Release explicitly; the new process image re-acquires it.
+    _release_clock_lock()
     try:
         os.execve(sys.executable, [sys.executable, os.path.abspath(__file__), *sys.argv[1:]], os.environ)
     except OSError as exc:
@@ -1163,8 +1180,9 @@ def main(argv=None):
     # lock object lives in this frame for the process lifetime; an
     # execve restart releases it and the fresh main() re-acquires it.
     config_dir().mkdir(parents=True, exist_ok=True)
-    clock_lock = QLockFile(str(config_dir() / "overlayclock-clock.lock"))
-    if not clock_lock.tryLock(100):
+    global _CLOCK_LOCK
+    _CLOCK_LOCK = QLockFile(str(config_dir() / "overlayclock-clock.lock"))
+    if not _CLOCK_LOCK.tryLock(100):
         print("overlay-clock: a clock process is already running",
               file=sys.stderr, flush=True)
         return 1

@@ -295,6 +295,23 @@ class LiveConfigTests(unittest.TestCase):
             self.assertEqual(events, {"live": [], "restart": []})
 
 
+class ClockLockReleaseTests(unittest.TestCase):
+    def test_release_clock_lock_unlocks_and_clears(self):
+        calls = []
+
+        class FakeLock:
+            def unlock(self):
+                calls.append(True)
+
+        oc._CLOCK_LOCK = FakeLock()
+        try:
+            oc._release_clock_lock()
+            oc._release_clock_lock()  # second call is a no-op
+        finally:
+            oc._CLOCK_LOCK = None
+        self.assertEqual(calls, [True])
+
+
 class RestartBudgetTests(unittest.TestCase):
     def test_window_budget(self):
         budget = oc.RestartBudget(max_restarts=10, window_seconds=3600)
