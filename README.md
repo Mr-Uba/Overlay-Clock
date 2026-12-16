@@ -63,9 +63,11 @@ show only the time digits (with whatever transparency you set).
 For free placement, set **Position** to **Custom (X/Y)** and enter
 exact X/Y coordinates in pixels from the top-left of the primary
 screen. Values are clamped so the clock stays fully on-screen. The
-**Corner** mode (with its margin) remains the default. In the
-XWayland fallback, dragging the clock with click-through off also
-switches it to custom coordinates at the dropped position.
+**Corner** mode (with its margin) remains the default. You can also
+drag the clock itself with the mouse (in both backends): turn
+click-through off, drag the clock, and on release it saves the
+dropped position as custom coordinates. Dragging is impossible
+while click-through is on, since clicks then pass through.
 
 ## How it works
 
@@ -91,8 +93,10 @@ active fullscreen window.
 
 - The clock does not (and by design cannot) draw over the KDE lock
   screen.
-- On Wayland the clock is anchored to a screen corner; it is not
-  freely draggable in layer-shell mode. Use the Corner setting.
+- On Wayland the clock is anchored by the compositor, so it cannot
+  be moved like a normal window. Dragging works with click-through
+  off (the dropped position is saved as custom coordinates); the
+  Corner and Custom X/Y settings always work.
 - Multi-monitor: the layer-shell surface is created on one output
   chosen by the compositor (usually the primary one).
 - The XWayland fallback stays on the virtual desktop where it was

@@ -187,6 +187,18 @@ def clamp_position(x, y, width, height, avail_width, avail_height):
     return max(0, min(int(x), max_x)), max(0, min(int(y), max_y))
 
 
+def absolute_position(cfg, width, height, avail_width, avail_height):
+    """On-screen top-left position of the clock for the given config."""
+    if cfg.get("position_mode") == "custom":
+        return clamp_position(cfg["position_x"], cfg["position_y"],
+                              width, height, avail_width, avail_height)
+    sides = CORNER_QML[cfg["corner"]][1]
+    margin = int(cfg["margin"])
+    x = avail_width - margin - width if "right" in sides else margin
+    y = avail_height - margin - height if "bottom" in sides else margin
+    return clamp_position(x, y, width, height, avail_width, avail_height)
+
+
 def layer_shell_plugin_path():
     plugins = QLibraryInfo.path(QLibraryInfo.LibraryPath.PluginsPath)
     return Path(plugins) / "wayland-shell-integration" / "liblayer-shell.so"
@@ -218,6 +230,16 @@ class ClockState(QObject):
         self._time_text = "--:--"
         self._opacity = DEFAULT_CONFIG["opacity_percent"] / 100.0
         self._show_background = DEFAULT_CONFIG["show_background"]
+        # Mouse-drag state (layer backend). Dragging needs pointer
+        # events, so it only works with click-through off.
+        self._custom_anchors = False
+        self._drag_margin_left = 0
+        self._drag_margin_top = 0
+        self._drag_start = (0, 0)
+        self._drag_moved = False
+        self._cfg_provider = None
+        self._drag_bounds = None  # (avail_w, avail_h, width, height)
+        self._config_path = None
 
     def get_time_text(self):
         return self._time_text
@@ -251,6 +273,98 @@ class ClockState(QObject):
 
     showBackground = Property(bool, get_show_background, set_show_background,
                               notify=showBackgroundChanged)
+
+    # --- drag support -------------------------------------------------
+    customAnchorsChanged = Signal()
+    dragMarginLeftChanged = Signal()
+    dragMarginTopChanged = Signal()
+
+    def get_custom_anchors(self):
+        return self._custom_anchors
+
+    def set_custom_anchors(self, value):
+        value = bool(value)
+        if value != self._custom_anchors:
+            self._custom_anchors = value
+            self.customAnchorsChanged.emit()
+
+    customAnchors = Property(bool, get_custom_anchors, set_custom_anchors,
+                             notify=customAnchorsChanged)
+
+    def get_drag_margin_left(self):
+        return self._drag_margin_left
+
+    def set_drag_margin_left(self, value):
+        value = int(value)
+        if value != self._drag_margin_left:
+            self._drag_margin_left = value
+            self.dragMarginLeftChanged.emit()
+
+    dragMarginLeft = Property(int, get_drag_margin_left, set_drag_margin_left,
+                              notify=dragMarginLeftChanged)
+
+    def get_drag_margin_top(self):
+        return self._drag_margin_top
+
+    def set_drag_margin_top(self, value):
+        value = int(value)
+        if value != self._drag_margin_top:
+            self._drag_margin_top = value
+            self.dragMarginTopChanged.emit()
+
+    dragMarginTop = Property(int, get_drag_margin_top, set_drag_margin_top,
+                             notify=dragMarginTopChanged)
+
+    def set_drag_context(self, cfg_provider, avail_width, avail_height,
+                         width, height):
+        """Wire drag handling to the live config and output geometry."""
+        self._cfg_provider = cfg_provider
+        self._drag_bounds = (avail_width, avail_height, width, height)
+
+    @Slot()
+    def dragStarted(self):
+        if self._cfg_provider is None or self._drag_bounds is None:
+            return
+        avail_w, avail_h, width, height = self._drag_bounds
+        self._drag_start = absolute_position(
+            self._cfg_provider(), width, height, avail_w, avail_h)
+        self._drag_moved = False
+        self.set_drag_margin_left(self._drag_start[0])
+        self.set_drag_margin_top(self._drag_start[1])
+
+    @Slot(float, float)
+    def dragMoved(self, dx, dy):
+        if self._cfg_provider is None:
+            return
+        if not self._drag_moved and max(abs(dx), abs(dy)) <= 4:
+            return  # treat as a click, not a drag
+        self._drag_moved = True
+        self.set_custom_anchors(True)
+        x = self._drag_start[0] + dx
+        y = self._drag_start[1] + dy
+        if self._drag_bounds is not None:
+            avail_w, avail_h, width, height = self._drag_bounds
+            x, y = clamp_position(x, y, width, height, avail_w, avail_h)
+        self.set_drag_margin_left(max(0, int(round(x))))
+        self.set_drag_margin_top(max(0, int(round(y))))
+
+    @Slot()
+    def dragEnded(self):
+        if not self._drag_moved or self._cfg_provider is None:
+            return
+        self._drag_moved = False
+        cfg = load_config(self._config_path)
+        if (cfg.get("position_mode") == "custom"
+                and cfg.get("position_x") == self._drag_margin_left
+                and cfg.get("position_y") == self._drag_margin_top):
+            return
+        cfg["position_mode"] = "custom"
+        cfg["position_x"] = self._drag_margin_left
+        cfg["position_y"] = self._drag_margin_top
+        # Saving triggers the structural-change restart, which
+        # recreates the surface at the dropped position (and also
+        # covers compositors that ignore runtime margin changes).
+        save_config(cfg, self._config_path)
 
 
 class RestartBudget:
@@ -489,7 +603,9 @@ Window {
 
     LayerShell.Window.scope: "overlay-clock"
     LayerShell.Window.layer: LayerShell.Window.LayerOverlay
-    LayerShell.Window.anchors: __ANCHORS__
+    LayerShell.Window.anchors: clock.customAnchors
+        ? (LayerShell.Window.AnchorTop | LayerShell.Window.AnchorLeft)
+        : __ANCHORS__
 __MARGINS__
     LayerShell.Window.exclusionZone: 0
     LayerShell.Window.keyboardInteractivity: LayerShell.Window.KeyboardInteractivityNone
@@ -512,6 +628,16 @@ __MARGINS__
         font.pixelSize: __FONT_SIZE__
         font.bold: true
     }
+
+    MouseArea {
+        anchors.fill: parent
+        cursorShape: Qt.SizeAllCursor
+        property real pressX: 0
+        property real pressY: 0
+        onPressed: (mouse) => { pressX = mouse.x; pressY = mouse.y; clock.dragStarted() }
+        onPositionChanged: (mouse) => { if (pressed) clock.dragMoved(mouse.x - pressX, mouse.y - pressY) }
+        onReleased: clock.dragEnded()
+    }
 }
 """
 
@@ -532,8 +658,17 @@ def _layer_qml(cfg):
         anchors_expr, sides = CORNER_QML[cfg["corner"]]
         margins = {side: (cfg["margin"] if side in sides else 0)
                    for side in ("top", "bottom", "left", "right")}
+    def margin_value(side):
+        # While dragging, left/top margins follow the pointer; the
+        # baked values apply otherwise (corner or custom mode).
+        if side == "left":
+            return f"clock.customAnchors ? clock.dragMarginLeft : {margins[side]}"
+        if side == "top":
+            return f"clock.customAnchors ? clock.dragMarginTop : {margins[side]}"
+        return str(margins[side])
+
     margin_lines = "\n".join(
-        f"    LayerShell.Window.margins.{side}: {margins[side]}"
+        f"    LayerShell.Window.margins.{side}: {margin_value(side)}"
         for side in ("top", "bottom", "left", "right")
     )
     flags = "Qt.FramelessWindowHint | Qt.WindowDoesNotAcceptFocus"
@@ -554,6 +689,12 @@ def run_clock_layer(cfg):
     state = ClockState()
     state.set_opacity(live.current["opacity_percent"] / 100.0)
     state.set_show_background(live.current["show_background"])
+    screen = QGuiApplication.primaryScreen()
+    if screen is not None:
+        avail = screen.availableGeometry()
+        win_w, win_h = _window_size_for(cfg)
+        state.set_drag_context(lambda: live.current,
+                               avail.width(), avail.height(), win_w, win_h)
 
     def tick():
         state.set_time_text(format_time(datetime.now(), live.current["use_24h"],
