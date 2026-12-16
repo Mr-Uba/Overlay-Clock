@@ -14,6 +14,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import overlay_clock as oc  # noqa: E402
+from PySide6.QtGui import QGuiApplication  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
 _app = None
@@ -36,7 +37,8 @@ class ConfigTests(unittest.TestCase):
             path = Path(tmp) / "sub" / "overlayclock.conf"
             wanted = dict(oc.DEFAULT_CONFIG, opacity_percent=80, corner="bottom-left",
                           margin=24, font_size=64, use_24h=False,
-                          show_seconds=False, click_through=True)
+                          show_seconds=False, click_through=True,
+                          position_mode="custom", position_x=300, position_y=150)
             oc.save_config(wanted, path)
             self.assertEqual(oc.load_config(path), wanted)
 
@@ -50,7 +52,9 @@ class ConfigTests(unittest.TestCase):
         cfg = oc.validate_config({"corner": "middle", "margin": "lots",
                                   "font_size": -3, "use_24h": "false",
                                   "show_seconds": 0, "opacity_percent": 33,
-                                  "show_background": "false"})
+                                  "show_background": "false",
+                                  "position_mode": "middle",
+                                  "position_x": "abc", "position_y": -5})
         self.assertEqual(cfg["corner"], "top-right")
         self.assertEqual(cfg["margin"], oc.DEFAULT_CONFIG["margin"])
         self.assertEqual(cfg["font_size"], 12)  # clamped, not defaulted
@@ -58,6 +62,9 @@ class ConfigTests(unittest.TestCase):
         self.assertFalse(cfg["show_seconds"])
         self.assertFalse(cfg["show_background"])
         self.assertEqual(cfg["opacity_percent"], 33)
+        self.assertEqual(cfg["position_mode"], "corner")
+        self.assertEqual(cfg["position_x"], 24)
+        self.assertEqual(cfg["position_y"], 0)  # clamped, not defaulted
 
     def test_malformed_ini_yields_defaults(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -142,6 +149,28 @@ class CornerQmlTests(unittest.TestCase):
         self.assertIn("margins.top: 12", qml)
         self.assertIn("margins.right: 12", qml)
 
+    def test_layer_qml_custom_position(self):
+        cfg = dict(oc.DEFAULT_CONFIG, position_mode="custom",
+                   position_x=300, position_y=150)
+        qml = oc._layer_qml(cfg)
+        self.assertIn("AnchorTop", qml)
+        self.assertIn("AnchorLeft", qml)
+        self.assertNotIn("AnchorRight", qml)
+        width, height = oc._window_size_for(cfg)
+        avail = QGuiApplication.primaryScreen().availableGeometry()
+        expect_x, expect_y = oc.clamp_position(
+            300, 150, width, height, avail.width(), avail.height())
+        self.assertIn(f"margins.left: {expect_x}", qml)
+        self.assertIn(f"margins.top: {expect_y}", qml)
+        self.assertIn("margins.right: 0", qml)
+        self.assertIn("margins.bottom: 0", qml)
+
+    def test_clamp_position(self):
+        self.assertEqual(oc.clamp_position(300, 150, 325, 78, 1920, 1080), (300, 150))
+        self.assertEqual(oc.clamp_position(99999, 99999, 325, 78, 1920, 1080),
+                         (1920 - 325, 1080 - 78))
+        self.assertEqual(oc.clamp_position(-5, -5, 325, 78, 1920, 1080), (0, 0))
+
     def test_layer_qml_click_through_can_be_disabled(self):
         cfg = dict(oc.DEFAULT_CONFIG, click_through=False)
         qml = oc._layer_qml(cfg)
@@ -214,6 +243,17 @@ class LiveConfigTests(unittest.TestCase):
             self.assertEqual(events["live"], [True])
             self.assertEqual(events["restart"], [])
             self.assertFalse(watcher.current["show_background"])
+
+    def test_custom_position_change_requests_restart(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            watcher, path, events = self._watcher(tmp)
+            cfg = oc.load_config(path)
+            cfg["position_mode"] = "custom"
+            cfg["position_x"] = 500
+            oc.save_config(cfg, path)
+            watcher.poll()
+            self.assertEqual(events["restart"], [True])
+            self.assertEqual(events["live"], [])
 
     def test_corner_change_requests_restart(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -307,6 +347,24 @@ class BackgroundAlphaTests(unittest.TestCase):
         self.assertIn("visible: clock.showBackground", qml)
 
 
+class X11PlacementTests(unittest.TestCase):
+    def test_custom_position_places_window(self):
+        cfg = oc.validate_config(dict(oc.DEFAULT_CONFIG, position_mode="custom",
+                                      position_x=10, position_y=20))
+        widget = oc.X11Clock(cfg)
+        geo = QGuiApplication.primaryScreen().availableGeometry()
+        self.assertEqual(widget.x(), geo.left() + 10)
+        self.assertEqual(widget.y(), geo.top() + 20)
+
+    def test_custom_position_is_clamped_on_screen(self):
+        cfg = oc.validate_config(dict(oc.DEFAULT_CONFIG, position_mode="custom",
+                                      position_x=99999, position_y=99999))
+        widget = oc.X11Clock(cfg)
+        geo = QGuiApplication.primaryScreen().availableGeometry()
+        self.assertLessEqual(widget.x() + widget.width(), geo.right() + 1)
+        self.assertLessEqual(widget.y() + widget.height(), geo.bottom() + 1)
+
+
 class SettingsDialogPathTests(unittest.TestCase):
     def test_dialog_writes_to_injected_config_path(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -335,6 +393,23 @@ class SettingsDialogPathTests(unittest.TestCase):
             dialog.background_box.setChecked(False)
             dialog._flush_pending()
             self.assertFalse(oc.load_config(path)["show_background"])
+
+    def test_dialog_custom_position_writes_config_and_enables_xy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "overlayclock.conf"
+            dialog = oc.SettingsDialog(path=str(path))
+            self.assertFalse(dialog.pos_x_spin.isEnabled())
+            dialog.position_box.setCurrentIndex(
+                oc.POSITION_MODES.index("custom"))
+            dialog.pos_x_spin.setValue(300)
+            dialog.pos_y_spin.setValue(150)
+            dialog._flush_pending()
+            saved = oc.load_config(path)
+            self.assertEqual(saved["position_mode"], "custom")
+            self.assertEqual(saved["position_x"], 300)
+            self.assertEqual(saved["position_y"], 150)
+            self.assertTrue(dialog.pos_x_spin.isEnabled())
+            self.assertFalse(dialog.corner_box.isEnabled())
 
     def test_dialog_apply_preserves_externally_saved_keys(self):
         with tempfile.TemporaryDirectory() as tmp:

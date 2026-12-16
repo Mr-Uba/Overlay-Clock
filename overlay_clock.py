@@ -37,7 +37,9 @@ from PySide6.QtWidgets import QApplication, QCheckBox, QComboBox, QFormLayout, Q
 
 SECTION = "overlay"
 CORNERS = ("top-right", "top-left", "bottom-right", "bottom-left")
-STRUCTURAL_KEYS = ("corner", "margin", "font_size", "click_through")
+STRUCTURAL_KEYS = ("corner", "margin", "font_size", "click_through",
+                   "position_mode", "position_x", "position_y")
+POSITION_MODES = ("corner", "custom")
 
 DEFAULT_CONFIG = {
     "opacity_percent": 50,
@@ -48,6 +50,9 @@ DEFAULT_CONFIG = {
     "show_seconds": True,
     "click_through": True,
     "show_background": True,
+    "position_mode": "corner",
+    "position_x": 24,
+    "position_y": 24,
 }
 
 # Corner name -> (QML anchor flag expression, anchored edge names)
@@ -87,6 +92,12 @@ def validate_config(raw):
     cfg["opacity_percent"] = clamp_opacity_percent(raw.get("opacity_percent", cfg["opacity_percent"]))
     if raw.get("corner") in CORNERS:
         cfg["corner"] = raw["corner"]
+    if raw.get("position_mode") in POSITION_MODES:
+        cfg["position_mode"] = raw["position_mode"]
+    cfg["position_x"] = _clamp_int(raw.get("position_x", cfg["position_x"]),
+                                   0, 10000, DEFAULT_CONFIG["position_x"])
+    cfg["position_y"] = _clamp_int(raw.get("position_y", cfg["position_y"]),
+                                   0, 10000, DEFAULT_CONFIG["position_y"])
     cfg["margin"] = _clamp_int(raw.get("margin", cfg["margin"]), 0, 500, DEFAULT_CONFIG["margin"])
     cfg["font_size"] = _clamp_int(raw.get("font_size", cfg["font_size"]), 12, 200, DEFAULT_CONFIG["font_size"])
     for key in ("use_24h", "show_seconds", "click_through", "show_background"):
@@ -167,6 +178,13 @@ def estimate_clock_size(font_size, measure):
     width = int(worst) + 48
     height = int(font_size) + 36
     return width, height
+
+
+def clamp_position(x, y, width, height, avail_width, avail_height):
+    """Clamp a custom (x, y) placement so the window fits the output."""
+    max_x = max(0, avail_width - width)
+    max_y = max(0, avail_height - height)
+    return max(0, min(int(x), max_x)), max(0, min(int(y), max_y))
 
 
 def layer_shell_plugin_path():
@@ -482,15 +500,28 @@ __MARGINS__
 
 
 def _layer_qml(cfg):
-    anchors_expr, sides = CORNER_QML[cfg["corner"]]
+    width, height = _window_size_for(cfg)
+    if cfg.get("position_mode") == "custom":
+        # Free placement: anchor top-left and use margins as the
+        # absolute position, clamped so the surface fits the output.
+        anchors_expr = "LayerShell.Window.AnchorTop | LayerShell.Window.AnchorLeft"
+        x, y = cfg["position_x"], cfg["position_y"]
+        screen = QGuiApplication.primaryScreen()
+        if screen is not None:
+            avail = screen.availableGeometry()
+            x, y = clamp_position(x, y, width, height, avail.width(), avail.height())
+        margins = {"top": y, "bottom": 0, "left": x, "right": 0}
+    else:
+        anchors_expr, sides = CORNER_QML[cfg["corner"]]
+        margins = {side: (cfg["margin"] if side in sides else 0)
+                   for side in ("top", "bottom", "left", "right")}
     margin_lines = "\n".join(
-        f"    LayerShell.Window.margins.{side}: {cfg['margin'] if side in sides else 0}"
+        f"    LayerShell.Window.margins.{side}: {margins[side]}"
         for side in ("top", "bottom", "left", "right")
     )
     flags = "Qt.FramelessWindowHint | Qt.WindowDoesNotAcceptFocus"
     if cfg["click_through"]:
         flags += " | Qt.WindowTransparentForInput"
-    width, height = _window_size_for(cfg)
     return (LAYER_QML_TEMPLATE
             .replace("__FLAGS__", flags)
             .replace("__ANCHORS__", anchors_expr)
@@ -546,6 +577,8 @@ class X11Clock(QWidget):
         self._cfg = dict(cfg)
         self._text = "--:--"
         self._drag_offset = None
+        self._drag_start = None
+        self.on_position_changed = None  # callable(global_top_left) after a drag
         flags = Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint | Qt.WindowType.WindowDoesNotAcceptFocus
         if cfg["click_through"]:
             flags |= Qt.WindowType.WindowTransparentForInput
@@ -567,10 +600,14 @@ class X11Clock(QWidget):
         if screen is None:
             return
         geo = screen.availableGeometry()
-        margin = int(self._cfg["margin"])
-        sides = CORNER_QML[self._cfg["corner"]][1]
-        x = geo.right() - self.width() - margin if "right" in sides else geo.left() + margin
-        y = geo.bottom() - self.height() - margin if "bottom" in sides else geo.top() + margin
+        if self._cfg.get("position_mode") == "custom":
+            x = geo.left() + int(self._cfg["position_x"])
+            y = geo.top() + int(self._cfg["position_y"])
+        else:
+            margin = int(self._cfg["margin"])
+            sides = CORNER_QML[self._cfg["corner"]][1]
+            x = geo.right() - self.width() - margin if "right" in sides else geo.left() + margin
+            y = geo.bottom() - self.height() - margin if "bottom" in sides else geo.top() + margin
         # Clamp fully inside the available geometry (also when the
         # window is wider/taller than the output: pin to its origin).
         x = min(max(x, geo.left()), max(geo.left(), geo.right() - self.width() + 1))
@@ -603,6 +640,7 @@ class X11Clock(QWidget):
     def mousePressEvent(self, event):  # noqa: N802
         if not self._cfg["click_through"] and event.button() == Qt.MouseButton.LeftButton:
             self._drag_offset = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+            self._drag_start = self.frameGeometry().topLeft()
             event.accept()
 
     def mouseMoveEvent(self, event):  # noqa: N802
@@ -611,7 +649,15 @@ class X11Clock(QWidget):
             event.accept()
 
     def mouseReleaseEvent(self, event):  # noqa: N802
+        was_dragging = self._drag_offset is not None
         self._drag_offset = None
+        # Persist a completed drag as custom coordinates; the runner
+        # saves them and the config poll restarts us in place.
+        if was_dragging and self.on_position_changed is not None:
+            top_left = self.frameGeometry().topLeft()
+            if top_left != self._drag_start:
+                self.on_position_changed(top_left)
+        self._drag_start = None
         super().mouseReleaseEvent(event)
 
 
@@ -619,6 +665,17 @@ def run_clock_x11(cfg):
     app = QApplication([sys.argv[0]])
     live = LiveConfig(cfg)
     widget = X11Clock(cfg)
+
+    def persist_dragged_position(global_top_left):
+        screen = QGuiApplication.primaryScreen()
+        origin = screen.availableGeometry().topLeft() if screen is not None else global_top_left
+        dragged = load_config()
+        dragged["position_mode"] = "custom"
+        dragged["position_x"] = max(0, global_top_left.x() - origin.x())
+        dragged["position_y"] = max(0, global_top_left.y() - origin.y())
+        save_config(dragged)
+
+    widget.on_position_changed = persist_dragged_position
 
     def tick():
         widget.set_time_text(format_time(datetime.now(), live.current["use_24h"],
@@ -664,6 +721,22 @@ class SettingsDialog(QWidget):
         self.corner_box = QComboBox()
         self.corner_box.addItems([corner.replace("-", " ").title() for corner in CORNERS])
         self.corner_box.setAccessibleName("Screen corner")
+        self.position_box = QComboBox()
+        self.position_box.addItems(["Corner", "Custom (X/Y)"])
+        self.position_box.setAccessibleName("Position mode")
+        self.position_box.setAccessibleDescription(
+            "Corner anchors to a screen corner; Custom places the clock "
+            "at exact X/Y coordinates from the screen top-left")
+        self.pos_x_spin = QSpinBox()
+        self.pos_x_spin.setRange(0, 10000)
+        self.pos_x_spin.setSuffix(" px")
+        self.pos_x_spin.setAccessibleName("X position")
+        self.pos_x_spin.setKeyboardTracking(False)
+        self.pos_y_spin = QSpinBox()
+        self.pos_y_spin.setRange(0, 10000)
+        self.pos_y_spin.setSuffix(" px")
+        self.pos_y_spin.setAccessibleName("Y position")
+        self.pos_y_spin.setKeyboardTracking(False)
         self.margin_spin = QSpinBox()
         self.margin_spin.setRange(0, 500)
         self.margin_spin.setSuffix(" px")
@@ -687,17 +760,30 @@ class SettingsDialog(QWidget):
         # giving correct accessible names and Alt+letter mnemonics.
         opacity_text = QLabel("&Opacity")
         opacity_text.setBuddy(self.opacity_slider)
+        position_text = QLabel("&Position")
+        position_text.setBuddy(self.position_box)
         corner_text = QLabel("&Screen corner")
         corner_text.setBuddy(self.corner_box)
         margin_text = QLabel("&Margin from edge")
         margin_text.setBuddy(self.margin_spin)
+        pos_x_text = QLabel("&X position")
+        pos_x_text.setBuddy(self.pos_x_spin)
+        pos_y_text = QLabel("&Y position")
+        pos_y_text.setBuddy(self.pos_y_spin)
         font_text = QLabel("&Font size")
         font_text.setBuddy(self.font_spin)
+        self._corner_label = corner_text
+        self._margin_label = margin_text
+        self._pos_x_label = pos_x_text
+        self._pos_y_label = pos_y_text
 
         form = QFormLayout()
         form.addRow(opacity_text, self._opacity_row())
+        form.addRow(position_text, self.position_box)
         form.addRow(corner_text, self.corner_box)
         form.addRow(margin_text, self.margin_spin)
+        form.addRow(pos_x_text, self.pos_x_spin)
+        form.addRow(pos_y_text, self.pos_y_spin)
         form.addRow(font_text, self.font_spin)
         form.addRow(self.use24_box)
         form.addRow(self.seconds_box)
@@ -706,8 +792,8 @@ class SettingsDialog(QWidget):
 
         note = QLabel("Settings save automatically as you change them. "
                       "Opacity and format apply immediately. "
-                      "Corner, margin, font size and click-through restart "
-                      "the overlay automatically.")
+                      "Position, corner, margin, font size and click-through "
+                      "restart the overlay automatically.")
         note.setWordWrap(True)
 
         # One-line status for save feedback; reserve its height up front
@@ -728,7 +814,8 @@ class SettingsDialog(QWidget):
         layout.addWidget(self.status_label)
         layout.addLayout(button_row)
 
-        tab_chain = [self.opacity_slider, self.corner_box, self.margin_spin,
+        tab_chain = [self.opacity_slider, self.position_box, self.corner_box,
+                     self.margin_spin, self.pos_x_spin, self.pos_y_spin,
                      self.font_spin, self.use24_box, self.seconds_box,
                      self.click_box, self.background_box, close_button]
         for first, second in zip(tab_chain, tab_chain[1:]):
@@ -757,10 +844,15 @@ class SettingsDialog(QWidget):
     def _wire_signals(self):
         self.opacity_slider.valueChanged.connect(
             lambda v: self._apply("opacity_percent", v))
+        self.position_box.currentIndexChanged.connect(self._position_mode_changed)
         self.corner_box.currentIndexChanged.connect(
             lambda i: self._apply("corner", CORNERS[i]))
         self.margin_spin.valueChanged.connect(
             lambda v: self._apply("margin", v))
+        self.pos_x_spin.valueChanged.connect(
+            lambda v: self._apply("position_x", v))
+        self.pos_y_spin.valueChanged.connect(
+            lambda v: self._apply("position_y", v))
         self.font_spin.valueChanged.connect(
             lambda v: self._apply("font_size", v))
         self.use24_box.toggled.connect(lambda on: self._apply("use_24h", on))
@@ -768,6 +860,22 @@ class SettingsDialog(QWidget):
         self.click_box.toggled.connect(lambda on: self._apply("click_through", on))
         self.background_box.toggled.connect(
             lambda on: self._apply("show_background", on))
+
+    def _position_mode_changed(self, index):
+        mode = POSITION_MODES[index]
+        self._update_position_enabled(mode)
+        self._apply("position_mode", mode)
+
+    def _update_position_enabled(self, mode):
+        custom = mode == "custom"
+        self.corner_box.setEnabled(not custom)
+        self.margin_spin.setEnabled(not custom)
+        self._corner_label.setEnabled(not custom)
+        self._margin_label.setEnabled(not custom)
+        self.pos_x_spin.setEnabled(custom)
+        self.pos_y_spin.setEnabled(custom)
+        self._pos_x_label.setEnabled(custom)
+        self._pos_y_label.setEnabled(custom)
 
     def _apply(self, key, value):
         # Queue the change; _flush_pending persists it after a short
@@ -810,7 +918,8 @@ class SettingsDialog(QWidget):
     def refresh(self):
         """Re-read config from disk without triggering write-back signals."""
         self._cfg = load_config(self._path)
-        widgets = [self.opacity_slider, self.corner_box, self.margin_spin,
+        widgets = [self.opacity_slider, self.position_box, self.corner_box,
+                   self.margin_spin, self.pos_x_spin, self.pos_y_spin,
                    self.font_spin, self.use24_box, self.seconds_box,
                    self.click_box, self.background_box]
         for widget in widgets:
@@ -818,8 +927,12 @@ class SettingsDialog(QWidget):
         try:
             self.opacity_slider.setValue(self._cfg["opacity_percent"])
             self.opacity_label.setText(f'{self._cfg["opacity_percent"]} %')
+            self.position_box.setCurrentIndex(
+                POSITION_MODES.index(self._cfg["position_mode"]))
             self.corner_box.setCurrentIndex(CORNERS.index(self._cfg["corner"]))
             self.margin_spin.setValue(self._cfg["margin"])
+            self.pos_x_spin.setValue(self._cfg["position_x"])
+            self.pos_y_spin.setValue(self._cfg["position_y"])
             self.font_spin.setValue(self._cfg["font_size"])
             self.use24_box.setChecked(self._cfg["use_24h"])
             self.seconds_box.setChecked(self._cfg["show_seconds"])
@@ -828,6 +941,7 @@ class SettingsDialog(QWidget):
         finally:
             for widget in widgets:
                 widget.blockSignals(False)
+        self._update_position_enabled(self._cfg["position_mode"])
         self.status_label.setText("")
 
     def keyPressEvent(self, event):  # noqa: N802 (Qt naming)

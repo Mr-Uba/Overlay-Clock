@@ -48,9 +48,9 @@ The clock checks the file every second:
 
 - **Opacity, 24-hour format, show seconds, background frame** apply
   immediately.
-- **Corner, margin, font size, click-through** restart the clock
-  process automatically when changed (they are baked into the
-  layer-shell surface at creation).
+- **Position, corner, margin, font size, click-through** restart
+  the clock process automatically when changed (they are baked into
+  the layer-shell surface at creation).
 
 Click-through is on by default, so mouse clicks pass through the
 clock to the windows below it. Turn it off in Settings if you want
@@ -59,6 +59,13 @@ command always work either way.
 
 Turn off **Show background frame** to hide the pill and border and
 show only the time digits (with whatever transparency you set).
+
+For free placement, set **Position** to **Custom (X/Y)** and enter
+exact X/Y coordinates in pixels from the top-left of the primary
+screen. Values are clamped so the clock stays fully on-screen. The
+**Corner** mode (with its margin) remains the default. In the
+XWayland fallback, dragging the clock with click-through off also
+switches it to custom coordinates at the dropped position.
 
 ## How it works
 
