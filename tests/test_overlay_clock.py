@@ -193,15 +193,32 @@ class LiveConfigTests(unittest.TestCase):
             cfg = oc.load_config(path)
             cfg["corner"] = "bottom-right"
             oc.save_config(cfg, path)
-            watcher.poll()
+            watcher.poll(now=1000.0)
             self.assertEqual(events["restart"], [True])
             self.assertEqual(events["live"], [])
             # A successful restart (execve) never returns from poll();
-            # the in-process test path returns, so current must revert
-            # and the next poll must emit again (retry semantics).
+            # the in-process test path returns, simulating a failed
+            # restart: current reverts and the retry is backed off
+            # (next attempt no earlier than now + 1 s).
             self.assertEqual(watcher.current["corner"], "top-right")
-            watcher.poll()
+            watcher.poll(now=1000.5)
+            self.assertEqual(events["restart"], [True])
+            watcher.poll(now=1002.0)
             self.assertEqual(events["restart"], [True, True])
+
+    def test_restart_gives_up_after_3_failures(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            watcher, path, events = self._watcher(tmp)
+            cfg = oc.load_config(path)
+            cfg["corner"] = "bottom-right"
+            oc.save_config(cfg, path)
+            watcher.poll(now=1000.0)   # attempt 1, backoff +1 s
+            watcher.poll(now=1001.0)   # attempt 2, backoff +2 s
+            watcher.poll(now=1003.0)   # attempt 3: give up, accept new
+            self.assertEqual(len(events["restart"]), 3)
+            self.assertEqual(watcher.current["corner"], "bottom-right")
+            watcher.poll(now=2000.0)   # no further attempts for same config
+            self.assertEqual(len(events["restart"]), 3)
 
     def test_no_change_emits_nothing(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -210,14 +227,76 @@ class LiveConfigTests(unittest.TestCase):
             self.assertEqual(events, {"live": [], "restart": []})
 
 
+class RestartBudgetTests(unittest.TestCase):
+    def test_window_budget(self):
+        budget = oc.RestartBudget(max_restarts=10, window_seconds=3600)
+        for i in range(10):
+            self.assertTrue(budget.allow(1000.0 + i))
+            budget.record(1000.0 + i)
+        self.assertFalse(budget.allow(2000.0))
+        self.assertTrue(budget.allow(1000.0 + 3601))  # oldest pruned
+
+    def test_backoff_doubles_to_cap(self):
+        budget = oc.RestartBudget()
+        self.assertEqual(budget.delay_for(1000.0), 2)
+        budget.record(1000.0)
+        self.assertEqual(budget.delay_for(1001.0), 4)
+        budget.record(1001.0)
+        self.assertEqual(budget.delay_for(1002.0), 8)
+        for t in (1002.0, 1003.0, 1004.0):
+            budget.record(t)
+        self.assertEqual(budget.delay_for(1005.0), 60)
+
+    def test_reset_clears(self):
+        budget = oc.RestartBudget(max_restarts=1)
+        budget.record(0.0)
+        self.assertFalse(budget.allow(1.0))
+        budget.reset()
+        self.assertTrue(budget.allow(1.0))
+
+
+class TickDelayTests(unittest.TestCase):
+    def test_seconds_align_to_next_second(self):
+        moment = datetime(2026, 12, 16, 17, 39, 4, 250000)
+        self.assertEqual(oc._next_tick_delay_ms(moment, True), 750)
+        moment = datetime(2026, 12, 16, 17, 39, 4, 0)
+        self.assertEqual(oc._next_tick_delay_ms(moment, True), 1000)
+
+    def test_no_seconds_align_to_next_minute(self):
+        moment = datetime(2026, 12, 16, 17, 39, 4, 250000)
+        self.assertEqual(oc._next_tick_delay_ms(moment, False), 55750)
+
+
+class BackgroundAlphaTests(unittest.TestCase):
+    def test_alpha_curve(self):
+        self.assertAlmostEqual(oc._clock_background_alpha(0.0), 0.30)
+        self.assertAlmostEqual(oc._clock_background_alpha(0.5), 0.70)
+        self.assertAlmostEqual(oc._clock_background_alpha(1.0), 0.85)
+
+    def test_qml_uses_same_formula(self):
+        qml = oc._layer_qml(dict(oc.DEFAULT_CONFIG))
+        self.assertIn("Math.min(0.85, 0.30 + 0.80 * clock.opacity)", qml)
+
+
 class SettingsDialogPathTests(unittest.TestCase):
     def test_dialog_writes_to_injected_config_path(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "overlayclock.conf"
             dialog = oc.SettingsDialog(path=str(path))
             dialog.opacity_slider.setValue(70)
+            # Label updates immediately; the save is debounced.
             self.assertEqual(dialog.opacity_label.text(), "70 %")
+            dialog._flush_pending()
             self.assertEqual(oc.load_config(path)["opacity_percent"], 70)
+
+    def test_dialog_debounce_coalesces_to_final_value(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "overlayclock.conf"
+            dialog = oc.SettingsDialog(path=str(path))
+            dialog.opacity_slider.setValue(60)
+            dialog.opacity_slider.setValue(80)
+            dialog._flush_pending()
+            self.assertEqual(oc.load_config(path)["opacity_percent"], 80)
 
     def test_dialog_apply_preserves_externally_saved_keys(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -225,6 +304,7 @@ class SettingsDialogPathTests(unittest.TestCase):
             dialog = oc.SettingsDialog(path=str(path))
             oc.save_config(dict(oc.DEFAULT_CONFIG, opacity_percent=25), path)
             dialog.margin_spin.setValue(33)
+            dialog._flush_pending()
             saved = oc.load_config(path)
             self.assertEqual(saved["margin"], 33)
             self.assertEqual(saved["opacity_percent"], 25)

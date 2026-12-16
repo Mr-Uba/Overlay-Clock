@@ -2,7 +2,7 @@
 
 A time-only digital clock that floats above your other windows on
 Fedora KDE Plasma (Wayland). It is half-transparent by default and
-the transparency (plus corner, margin, font size, 12/24-hour format,
+the opacity (plus corner, margin, font size, 12/24-hour format,
 seconds, and click-through) is adjustable in Settings.
 
 ## Requirements
@@ -46,7 +46,7 @@ double-click it or use its menu for Settings, Restart overlay, Quit.
 Config is stored in `~/.config/overlayclock/overlayclock.conf`.
 The clock checks the file every second:
 
-- **Transparency, 24-hour format, show seconds** apply immediately.
+- **Opacity, 24-hour format, show seconds** apply immediately.
 - **Corner, margin, font size, click-through** restart the clock
   process automatically when changed (they are baked into the
   layer-shell surface at creation).

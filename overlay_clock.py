@@ -131,7 +131,9 @@ def save_config(cfg, path=None):
     parser = configparser.ConfigParser(interpolation=None)
     parser[SECTION] = {key: str(value).lower() if isinstance(value, bool) else str(value)
                        for key, value in cfg.items()}
-    tmp_path = path.with_name(path.name + ".tmp")
+    # Unique per process: two Settings dialogs (tray + standalone)
+    # saving at once must not share one temp file.
+    tmp_path = path.with_name(f"{path.name}.{os.getpid()}.tmp")
     with open(tmp_path, "w", encoding="utf-8") as handle:
         parser.write(handle)
         handle.flush()
@@ -218,6 +220,48 @@ class ClockState(QObject):
     opacity = Property(float, get_opacity, set_opacity, notify=opacityChanged)
 
 
+class RestartBudget:
+    """Rolling-window bound on automatic clock restarts, with backoff.
+
+    Separate from the immediate-crash counter in the supervisor: this
+    bound also catches slow crashes (running longer than the fast-fail
+    threshold before dying), which would otherwise respawn forever.
+    """
+
+    def __init__(self, max_restarts=10, window_seconds=3600):
+        self.max_restarts = max_restarts
+        self.window_seconds = window_seconds
+        self._times = []
+
+    def _prune(self, now):
+        cutoff = now - self.window_seconds
+        self._times = [t for t in self._times if t > cutoff]
+
+    def allow(self, now):
+        self._prune(now)
+        return len(self._times) < self.max_restarts
+
+    def record(self, now):
+        self._prune(now)
+        self._times.append(now)
+
+    def reset(self):
+        self._times.clear()
+
+    def delay_for(self, now):
+        """Backoff before the next restart: 2 s doubling to a 60 s cap."""
+        recent = sum(1 for t in self._times if t > now - 60)
+        return min(60, 2 * (2 ** min(recent, 5)))
+
+
+def _stat_signature(path):
+    try:
+        st = Path(path).stat()
+    except OSError:
+        return None
+    return (st.st_mtime_ns, st.st_size, st.st_ino)
+
+
 class LiveConfig(QObject):
     """Polls the config file; distinguishes live vs. restart changes."""
 
@@ -228,23 +272,56 @@ class LiveConfig(QObject):
         super().__init__(parent)
         self.current = dict(initial)
         self._path = Path(path) if path else config_path()
+        self._signature = _stat_signature(self._path)
+        self._last_seen = dict(initial)
+        self._restart_failures = 0
+        self._next_restart_at = 0.0
 
     @Slot()
-    def poll(self):
+    def poll(self, now=None):
+        # Stat-gate: re-parse only when the file actually changed
+        # (atomic saves change inode/mtime, so this catches them).
+        # Exception: a pending structural retry (current reverted
+        # after a failed restart) must fall through even when the
+        # file is unchanged, or the backoff retry could never fire.
+        signature = _stat_signature(self._path)
+        if signature == self._signature and self.current == self._last_seen:
+            return
+        self._signature = signature
         new = load_config(self._path)
+        self._last_seen = dict(new)
         keys = changed_keys(self.current, new)
         if not keys:
+            self._restart_failures = 0
+            self._next_restart_at = 0.0
             return
+        if not any(key in STRUCTURAL_KEYS for key in keys):
+            self.current = new
+            self.liveChanged.emit()
+            return
+        # Structural change: restart the process to apply it.
+        if now is None:
+            now = time.monotonic()
+        if now < self._next_restart_at:
+            return  # backing off after a failed restart; retry later
         old = self.current
         self.current = new
-        if any(key in STRUCTURAL_KEYS for key in keys):
-            self.restartRequested.emit()
-            # A successful restart (execve) never returns here. If it
-            # returned, the restart failed, so revert: the next poll
-            # will notice the same difference and retry.
-            self.current = old
+        self.restartRequested.emit()
+        # A successful restart (execve) never returns here. If it
+        # returned, the restart failed: count it, back off, and give
+        # up after 3 attempts (accepting the new values as current so
+        # the NEXT distinct change gets fresh attempts). Without this
+        # bound the 1 s poll would retry execve forever.
+        self._restart_failures += 1
+        if self._restart_failures >= 3:
+            print("overlay-clock: restart failed 3 times; giving up until "
+                  "the configuration changes again", file=sys.stderr, flush=True)
+            self._restart_failures = 0
+            self._next_restart_at = 0.0
         else:
-            self.liveChanged.emit()
+            self.current = old
+            backoff = min(60, 2 ** (self._restart_failures - 1))
+            self._next_restart_at = now + backoff
 
 
 def restart_self():
@@ -266,22 +343,79 @@ def _font_for(font_size):
     return font
 
 
+def _clock_background_alpha(opacity):
+    """Background-pill alpha for a given clock opacity.
+
+    The pill stays much darker than the white text even at the default
+    50% opacity, where a proportional background would wash out over
+    bright wallpapers (about 1.4:1 contrast, versus about 3.2:1 here
+    for the large default text). Keep in sync with LAYER_QML_TEMPLATE.
+    """
+    return min(0.85, 0.30 + 0.80 * opacity)
+
+
 def _window_size_for(cfg):
     metrics = QFontMetrics(_font_for(cfg["font_size"]))
-    return estimate_clock_size(cfg["font_size"], lambda text: metrics.horizontalAdvance(text))
+    width, height = estimate_clock_size(
+        cfg["font_size"], lambda text: metrics.horizontalAdvance(text))
+    # Never request a surface larger than the output minus the margin:
+    # an oversized font/margin combination would otherwise be clipped
+    # or placed partly off-screen (screen changes restart us, above).
+    screen = QGuiApplication.primaryScreen()
+    if screen is not None:
+        avail = screen.availableGeometry()
+        margin = int(cfg["margin"])
+        if avail.width() - margin > 0:
+            width = min(width, avail.width() - margin)
+        if avail.height() - margin > 0:
+            height = min(height, avail.height() - margin)
+    return width, height
+
+
+def _next_tick_delay_ms(moment, show_seconds):
+    """Milliseconds until the next displayed-value boundary.
+
+    Aligned to wall-clock boundaries (next second, or next minute when
+    seconds are hidden) instead of a fixed 4 Hz wakeup, so the idle
+    clock process barely wakes the CPU.
+    """
+    if show_seconds:
+        return max(1, 1000 - moment.microsecond // 1000)
+    return max(1, (60 - moment.second) * 1000 - moment.microsecond // 1000)
 
 
 def _start_clock_timers(live, on_tick, on_live):
     """Wire config polling and the time tick shared by both clock backends."""
     live.liveChanged.connect(on_live)
     live.restartRequested.connect(restart_self)
+
+    def tick_and_reschedule():
+        on_tick()
+        tick_timer.start(_next_tick_delay_ms(datetime.now(),
+                                             live.current["show_seconds"]))
+
     on_tick()
     tick_timer = QTimer(live)
-    tick_timer.timeout.connect(on_tick)
-    tick_timer.start(250)
+    tick_timer.setSingleShot(True)
+    tick_timer.timeout.connect(tick_and_reschedule)
+    tick_timer.start(_next_tick_delay_ms(datetime.now(),
+                                         live.current["show_seconds"]))
+
     poll_timer = QTimer(live)
     poll_timer.timeout.connect(live.poll)
     poll_timer.start(1000)
+
+    # Output added/removed or resized: restart so placement and size
+    # are recomputed for the new geometry (execve keeps the same PID,
+    # so the supervisor's process handle stays valid).
+    app = QGuiApplication.instance()
+    if app is not None:
+        app.screenAdded.connect(lambda *_args: restart_self())
+        app.screenRemoved.connect(lambda *_args: restart_self())
+        screen = app.primaryScreen()
+        if screen is not None:
+            screen.geometryChanged.connect(lambda *_args: restart_self())
+
     return tick_timer, poll_timer
 
 
@@ -298,6 +432,7 @@ Window {
     id: root
     flags: __FLAGS__
     visible: true
+    title: "Overlay Clock"
     color: "transparent"
     width: __WIDTH__
     height: __HEIGHT__
@@ -313,7 +448,7 @@ __MARGINS__
     Rectangle {
         anchors.fill: parent
         radius: 12
-        color: Qt.rgba(0.05, 0.05, 0.08, 0.55 * clock.opacity)
+        color: Qt.rgba(0.05, 0.05, 0.08, Math.min(0.85, 0.30 + 0.80 * clock.opacity))
         border.color: Qt.rgba(1, 1, 1, 0.35 * clock.opacity)
         border.width: 1
 
@@ -397,6 +532,12 @@ class X11Clock(QWidget):
         if cfg["click_through"]:
             flags |= Qt.WindowType.WindowTransparentForInput
         self.setWindowFlags(flags)
+        self.setWindowTitle("Overlay Clock")
+        self.setAccessibleName("Overlay Clock")
+        if not cfg["click_through"]:
+            # This fallback window can be dragged (the anchored
+            # layer-shell clock cannot); signal that with the cursor.
+            self.setCursor(Qt.CursorShape.SizeAllCursor)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
         width, height = _window_size_for(cfg)
@@ -412,6 +553,10 @@ class X11Clock(QWidget):
         sides = CORNER_QML[self._cfg["corner"]][1]
         x = geo.right() - self.width() - margin if "right" in sides else geo.left() + margin
         y = geo.bottom() - self.height() - margin if "bottom" in sides else geo.top() + margin
+        # Clamp fully inside the available geometry (also when the
+        # window is wider/taller than the output: pin to its origin).
+        x = min(max(x, geo.left()), max(geo.left(), geo.right() - self.width() + 1))
+        y = min(max(y, geo.top()), max(geo.top(), geo.bottom() - self.height() + 1))
         self.move(x, y)
 
     def set_live_config(self, cfg):
@@ -429,7 +574,7 @@ class X11Clock(QWidget):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         rect = self.rect()
         painter.setPen(QPen(QColor(255, 255, 255, int(255 * 0.35 * opacity))))
-        painter.setBrush(QColor(13, 13, 20, int(255 * 0.55 * opacity)))
+        painter.setBrush(QColor(13, 13, 20, int(255 * _clock_background_alpha(opacity))))
         painter.drawRoundedRect(1, 1, rect.width() - 2, rect.height() - 2, 12, 12)
         painter.setPen(QColor(255, 255, 255, int(255 * opacity)))
         painter.setFont(_font_for(self._cfg["font_size"]))
@@ -485,32 +630,70 @@ class SettingsDialog(QWidget):
 
         self.opacity_slider = QSlider(Qt.Orientation.Horizontal)
         self.opacity_slider.setRange(10, 100)
+        self.opacity_slider.setAccessibleName("Opacity")
+        self.opacity_slider.setAccessibleDescription(
+            "10 percent is faintest, 100 percent is fully opaque")
+        self.opacity_slider.setToolTip(
+            "Clock opacity: 10% faintest, 100% fully opaque")
         self.opacity_label = QLabel()
+        # Reserve the widest value's width so dragging the slider does
+        # not make the row (and dialog) jump between "10 %" and "100 %".
+        self.opacity_label.setMinimumWidth(
+            self.opacity_label.fontMetrics().horizontalAdvance("100 %") + 4)
+        self.opacity_label.setAlignment(
+            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         self.corner_box = QComboBox()
         self.corner_box.addItems([corner.replace("-", " ").title() for corner in CORNERS])
+        self.corner_box.setAccessibleName("Screen corner")
         self.margin_spin = QSpinBox()
         self.margin_spin.setRange(0, 500)
         self.margin_spin.setSuffix(" px")
+        self.margin_spin.setAccessibleName("Margin from edge")
+        # Commit typed values on Enter/focus-out only: applying on every
+        # keystroke would restart the clock for each intermediate digit.
+        # Stepper buttons and programmatic changes still apply at once.
+        self.margin_spin.setKeyboardTracking(False)
         self.font_spin = QSpinBox()
         self.font_spin.setRange(12, 200)
         self.font_spin.setSuffix(" px")
-        self.use24_box = QCheckBox("24-hour format")
-        self.seconds_box = QCheckBox("Show seconds")
-        self.click_box = QCheckBox("Click-through (mouse clicks pass through the clock)")
+        self.font_spin.setAccessibleName("Font size")
+        self.font_spin.setKeyboardTracking(False)
+        self.use24_box = QCheckBox("24-&hour format")
+        self.seconds_box = QCheckBox("Show s&econds")
+        self.click_box = QCheckBox("&Click-through (mouse clicks pass through the clock)")
+
+        # Explicit labels (instead of addRow text) so each label's buddy
+        # is the field itself - notably the slider, not its row container -
+        # giving correct accessible names and Alt+letter mnemonics.
+        opacity_text = QLabel("&Opacity")
+        opacity_text.setBuddy(self.opacity_slider)
+        corner_text = QLabel("&Screen corner")
+        corner_text.setBuddy(self.corner_box)
+        margin_text = QLabel("&Margin from edge")
+        margin_text.setBuddy(self.margin_spin)
+        font_text = QLabel("&Font size")
+        font_text.setBuddy(self.font_spin)
 
         form = QFormLayout()
-        form.addRow("Transparency", self._opacity_row())
-        form.addRow("Screen corner", self.corner_box)
-        form.addRow("Margin from edge", self.margin_spin)
-        form.addRow("Font size", self.font_spin)
+        form.addRow(opacity_text, self._opacity_row())
+        form.addRow(corner_text, self.corner_box)
+        form.addRow(margin_text, self.margin_spin)
+        form.addRow(font_text, self.font_spin)
         form.addRow(self.use24_box)
         form.addRow(self.seconds_box)
         form.addRow(self.click_box)
 
-        note = QLabel("Transparency and format apply immediately. "
+        note = QLabel("Settings save automatically as you change them. "
+                      "Opacity and format apply immediately. "
                       "Corner, margin, font size and click-through restart "
                       "the overlay automatically.")
         note.setWordWrap(True)
+
+        # One-line status for save feedback; reserve its height up front
+        # so the dialog does not resize when a message appears.
+        self.status_label = QLabel("")
+        self.status_label.setMinimumHeight(
+            self.status_label.fontMetrics().lineSpacing())
 
         close_button = QPushButton("Close")
         close_button.clicked.connect(self.close)
@@ -521,7 +704,23 @@ class SettingsDialog(QWidget):
         layout = QVBoxLayout(self)
         layout.addLayout(form)
         layout.addWidget(note)
+        layout.addWidget(self.status_label)
         layout.addLayout(button_row)
+
+        tab_chain = [self.opacity_slider, self.corner_box, self.margin_spin,
+                     self.font_spin, self.use24_box, self.seconds_box,
+                     self.click_box, close_button]
+        for first, second in zip(tab_chain, tab_chain[1:]):
+            self.setTabOrder(first, second)
+
+        # Debounce saves: a slider drag or stepper run would otherwise
+        # rewrite the config (with fsync) on every intermediate step,
+        # and structural steps would restart the clock repeatedly.
+        self._pending = {}
+        self._save_timer = QTimer(self)
+        self._save_timer.setSingleShot(True)
+        self._save_timer.setInterval(200)
+        self._save_timer.timeout.connect(self._flush_pending)
 
         self._wire_signals()
         self.refresh()
@@ -548,14 +747,42 @@ class SettingsDialog(QWidget):
         self.click_box.toggled.connect(lambda on: self._apply("click_through", on))
 
     def _apply(self, key, value):
+        # Queue the change; _flush_pending persists it after a short
+        # debounce so rapid intermediate values coalesce into one save.
+        # The opacity readout updates immediately for drag feedback.
+        self._pending[key] = value
+        if key == "opacity_percent":
+            self.opacity_label.setText(f"{value} %")
+        self._save_timer.start()
+
+    def _flush_pending(self):
+        if not self._pending:
+            return
+        pending = self._pending
+        self._pending = {}
         # Re-read first: another dialog (tray or standalone) may have
         # saved different keys since this dialog was shown. Saving our
         # stale snapshot wholesale would silently revert theirs.
         self._cfg = load_config(self._path)
-        self._cfg[key] = value
-        self._cfg = save_config(self._cfg, self._path)
-        if key == "opacity_percent":
-            self.opacity_label.setText(f"{value} %")
+        self._cfg.update(pending)
+        try:
+            self._cfg = save_config(self._cfg, self._path)
+        except OSError:
+            # Never leave the dialog showing a value that was not saved.
+            self.refresh()
+            self.status_label.setText(
+                "Could not save settings - reverted to saved values.")
+            return
+        if any(key in STRUCTURAL_KEYS for key in pending):
+            self.status_label.setText("Saved. Overlay will restart to apply this.")
+        else:
+            self.status_label.setText("")
+
+    def closeEvent(self, event):  # noqa: N802 (Qt naming)
+        # Persist a change made just before closing instead of losing
+        # it to the debounce window.
+        self._flush_pending()
+        super().closeEvent(event)
 
     def refresh(self):
         """Re-read config from disk without triggering write-back signals."""
@@ -576,6 +803,18 @@ class SettingsDialog(QWidget):
         finally:
             for widget in widgets:
                 widget.blockSignals(False)
+        self.status_label.setText("")
+
+    def keyPressEvent(self, event):  # noqa: N802 (Qt naming)
+        # A plain QWidget does not close on Esc like a QDialog does.
+        # Unhandled Esc presses propagate here from the focused control
+        # (a spin box's uncommitted typed text is simply discarded,
+        # since typed values only save on Enter/focus-out).
+        if event.key() == Qt.Key.Key_Escape:
+            self.close()
+            event.accept()
+            return
+        super().keyPressEvent(event)
 
     def showEvent(self, event):  # noqa: N802
         self.refresh()
@@ -584,6 +823,8 @@ class SettingsDialog(QWidget):
 
 def run_settings():
     app = QApplication([sys.argv[0]])
+    app.setApplicationName("Overlay Clock")
+    app.setDesktopFileName("overlayclock")
     dialog = SettingsDialog()
     dialog.show()
     return app.exec()
@@ -596,6 +837,8 @@ def run_settings():
 def run_supervisor(backend):
     backend = choose_backend(backend)
     app = QApplication([sys.argv[0]])
+    app.setApplicationName("Overlay Clock")
+    app.setDesktopFileName("overlayclock")
 
     config_dir().mkdir(parents=True, exist_ok=True)
     lock = QLockFile(str(config_dir() / "overlayclock.lock"))
@@ -604,7 +847,8 @@ def run_supervisor(backend):
                             "Overlay Clock is already running (see the tray icon).")
         return 1
 
-    state = {"stopping": False, "restarting": False, "failures": 0, "started_at": None}
+    state = {"stopping": False, "restarting": False, "failures": 0,
+             "started_at": None, "budget": RestartBudget()}
     proc = QProcess(app)
     proc.setProcessChannelMode(QProcess.ProcessChannelMode.ForwardedChannels)
 
@@ -648,9 +892,27 @@ def run_supervisor(backend):
                              "See README Troubleshooting.",
                              QSystemTrayIcon.MessageIcon.Critical, 10000)
             return
+        # Slow crashes reset the fast-failure counter above, so bound
+        # them too: at most 10 automatic restarts per hour, with
+        # exponential backoff (2 s doubling to 60 s).
+        now = time.monotonic()
+        budget = state["budget"]
+        if not budget.allow(now):
+            print("overlay-clock: restart budget exhausted (10 restarts/hour); "
+                  "not restarting. Use the tray Restart action after fixing "
+                  "the problem (see README Troubleshooting).",
+                  file=sys.stderr, flush=True)
+            tray.showMessage("Overlay Clock",
+                             "The clock overlay keeps exiting and was stopped. "
+                             "Use Restart overlay from the tray after fixing "
+                             "the problem (see README Troubleshooting).",
+                             QSystemTrayIcon.MessageIcon.Critical, 10000)
+            return
+        delay = budget.delay_for(now)
+        budget.record(now)
         print(f"overlay-clock: clock child exited (code={exit_code}), "
-              "restarting in 2 s", file=sys.stderr, flush=True)
-        QTimer.singleShot(2000, start_clock)
+              f"restarting in {delay:g} s", file=sys.stderr, flush=True)
+        QTimer.singleShot(int(delay * 1000), start_clock)
 
     proc.finished.connect(on_clock_finished)
 
@@ -668,6 +930,7 @@ def run_supervisor(backend):
 
     def restart_clock():
         state["failures"] = 0
+        state["budget"].reset()  # manual restart is user intent: fresh budget
         if proc.state() == QProcess.ProcessState.NotRunning:
             start_clock()
             return
@@ -700,18 +963,25 @@ def run_supervisor(backend):
         if not icon.isNull():
             tray.setIcon(icon)
             break
-    tray.setToolTip("Overlay Clock")
+    tray.setToolTip("Overlay Clock\n"
+                    "Double-click for Settings, right-click for menu")
     menu = QMenu()
-    menu.addAction("Settings...", show_settings)
-    menu.addAction("Restart overlay", restart_clock)
+    settings_action = menu.addAction("&Settings...", show_settings)
+    settings_action.setIcon(QIcon.fromTheme("configure"))
+    restart_action = menu.addAction("&Restart overlay", restart_clock)
+    restart_action.setIcon(QIcon.fromTheme("view-refresh"))
     menu.addSeparator()
-    quit_action = menu.addAction("Quit")
+    quit_action = menu.addAction("&Quit")
+    quit_action.setIcon(QIcon.fromTheme("application-exit"))
     quit_action.triggered.connect(quit_app)
     tray.setContextMenu(menu)
     tray.activated.connect(
         lambda reason: show_settings()
         if reason == QSystemTrayIcon.ActivationReason.DoubleClick else None)
     if tray.isSystemTrayAvailable():
+        # The tray app must outlive the Settings dialog: closing the
+        # dialog must not quit the supervisor while the tray icon lives.
+        app.setQuitOnLastWindowClosed(False)
         tray.show()
     else:
         print("overlay-clock: system tray unavailable; opening Settings directly. "
@@ -749,7 +1019,16 @@ def main(argv=None):
             return run_settings()
         return run_supervisor(args.backend)
 
-    # clock mode
+    # clock mode: one clock process at a time (separate lock from the
+    # supervisor's, since the supervisor spawns this process). The
+    # lock object lives in this frame for the process lifetime; an
+    # execve restart releases it and the fresh main() re-acquires it.
+    config_dir().mkdir(parents=True, exist_ok=True)
+    clock_lock = QLockFile(str(config_dir() / "overlayclock-clock.lock"))
+    if not clock_lock.tryLock(100):
+        print("overlay-clock: a clock process is already running",
+              file=sys.stderr, flush=True)
+        return 1
     backend = choose_backend(args.backend)
     if backend == "layer":
         os.environ["QT_WAYLAND_SHELL_INTEGRATION"] = "layer-shell"
