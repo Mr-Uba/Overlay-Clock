@@ -137,8 +137,8 @@ class CornerQmlTests(unittest.TestCase):
         self.assertIn("AnchorBottom", qml)
         self.assertIn("AnchorLeft", qml)
         self.assertIn("margins.bottom: 20", qml)
-        self.assertIn("clock.dragMarginLeft : 20", qml)
-        self.assertIn("clock.dragMarginTop : 0", qml)
+        self.assertIn("margins.left: 20", qml)
+        self.assertIn("margins.top: 0", qml)
         self.assertIn("WindowTransparentForInput", qml)
         self.assertIn("KeyboardInteractivityNone", qml)
         self.assertIn('"overlay-clock"', qml)
@@ -146,11 +146,10 @@ class CornerQmlTests(unittest.TestCase):
     def test_layer_qml_default_is_click_through(self):
         qml = oc._layer_qml(dict(oc.DEFAULT_CONFIG))
         self.assertIn("WindowTransparentForInput", qml)
-        self.assertIn("clock.dragMarginTop : 12", qml)
+        self.assertIn("margins.top: 12", qml)
         self.assertIn("margins.right: 12", qml)
         self.assertIn("MouseArea", qml)
         self.assertIn("clock.dragMoved", qml)
-        self.assertIn("clock.customAnchors", qml)
         self.assertIn("x: clock.dragOffsetX", qml)
 
     def test_layer_qml_custom_position(self):
@@ -164,8 +163,8 @@ class CornerQmlTests(unittest.TestCase):
         avail = QGuiApplication.primaryScreen().availableGeometry()
         expect_x, expect_y = oc.clamp_position(
             300, 150, width, height, avail.width(), avail.height())
-        self.assertIn(f"clock.dragMarginLeft : {expect_x}", qml)
-        self.assertIn(f"clock.dragMarginTop : {expect_y}", qml)
+        self.assertIn(f"margins.left: {expect_x}", qml)
+        self.assertIn(f"margins.top: {expect_y}", qml)
         self.assertIn("margins.right: 0", qml)
         self.assertIn("margins.bottom: 0", qml)
 
@@ -218,12 +217,11 @@ class ClockDragTests(unittest.TestCase):
             cfg = oc.validate_config(dict(oc.DEFAULT_CONFIG, corner="top-right", margin=12))
             state, path = self._state(tmp, cfg)
             state.dragStarted()
-            self.assertEqual(state.dragMarginLeft, 1920 - 12 - 340)
-            self.assertEqual(state.dragMarginTop, 12)
             state.dragMoved(-100.0, 50.0)
-            self.assertTrue(state.customAnchors)
-            self.assertEqual(state.dragMarginLeft, 1920 - 12 - 340 - 100)
-            self.assertEqual(state.dragMarginTop, 62)
+            # Offsets coalesce: nothing applies until the frame timer
+            # (or an explicit flush) runs.
+            self.assertEqual(state.dragOffsetX, 0)
+            state._apply_pending_drag()
             self.assertEqual(state.dragOffsetX, -100)
             self.assertEqual(state.dragOffsetY, 50)
             state.dragEnded()
@@ -243,7 +241,7 @@ class ClockDragTests(unittest.TestCase):
             state.dragEnded()
             saved = oc.load_config(path)
             self.assertEqual(saved["position_mode"], "corner")
-            self.assertFalse(state.customAnchors)
+            self.assertEqual(state.dragOffsetX, 0)
 
     def test_drag_clamped_to_output(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -251,8 +249,10 @@ class ClockDragTests(unittest.TestCase):
             state, path = self._state(tmp, cfg)
             state.dragStarted()
             state.dragMoved(99999.0, 99999.0)
-            self.assertEqual(state.dragMarginLeft, 1920 - 340)
-            self.assertEqual(state.dragMarginTop, 1080 - 78)
+            state.dragEnded()
+            saved = oc.load_config(path)
+            self.assertEqual(saved["position_x"], 1920 - 340)
+            self.assertEqual(saved["position_y"], 1080 - 78)
 
 
 class ClockStateTests(unittest.TestCase):
