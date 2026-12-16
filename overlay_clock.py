@@ -20,6 +20,7 @@ process automatically when changed.
 
 import argparse
 import configparser
+import math
 import os
 import sys
 import time
@@ -53,6 +54,8 @@ DEFAULT_CONFIG = {
     "position_mode": "corner",
     "position_x": 24,
     "position_y": 24,
+    "reminders_enabled": False,
+    "reminder_minutes": 25,
 }
 
 # Corner name -> (QML anchor flag expression, anchored edge names)
@@ -98,9 +101,13 @@ def validate_config(raw):
                                    0, 10000, DEFAULT_CONFIG["position_x"])
     cfg["position_y"] = _clamp_int(raw.get("position_y", cfg["position_y"]),
                                    0, 10000, DEFAULT_CONFIG["position_y"])
+    cfg["reminder_minutes"] = _clamp_int(
+        raw.get("reminder_minutes", cfg["reminder_minutes"]),
+        1, 240, DEFAULT_CONFIG["reminder_minutes"])
     cfg["margin"] = _clamp_int(raw.get("margin", cfg["margin"]), 0, 500, DEFAULT_CONFIG["margin"])
     cfg["font_size"] = _clamp_int(raw.get("font_size", cfg["font_size"]), 12, 200, DEFAULT_CONFIG["font_size"])
-    for key in ("use_24h", "show_seconds", "click_through", "show_background"):
+    for key in ("use_24h", "show_seconds", "click_through", "show_background",
+                "reminders_enabled"):
         if key in raw:
             value = raw[key]
             if isinstance(value, bool):
@@ -199,6 +206,78 @@ def absolute_position(cfg, width, height, avail_width, avail_height):
     return clamp_position(x, y, width, height, avail_width, avail_height)
 
 
+PULSE_SECONDS = 10.0
+PULSE_PERIOD_SECONDS = 1.6
+
+
+def pulse_factor(elapsed, duration=PULSE_SECONDS, period=PULSE_PERIOD_SECONDS):
+    """0 at pulse start/end, 1 at each period peak (smooth sine)."""
+    if elapsed < 0 or elapsed >= duration:
+        return 0.0
+    phase = 2 * math.pi * (elapsed / period) - math.pi / 2
+    return 0.5 + 0.5 * math.sin(phase)
+
+
+def effective_opacity(base, pulse):
+    """Brightness during a pulse: oscillates from base up to full."""
+    base = max(0.0, min(1.0, float(base)))
+    pulse = max(0.0, min(1.0, float(pulse)))
+    return base + (1.0 - base) * pulse
+
+
+def pulse_text_color(pulse):
+    """White text warming toward amber (255,191,64) at full pulse."""
+    p = max(0.0, min(1.0, float(pulse)))
+    return (255, int(round(255 - 64 * p)), int(round(255 - 191 * p)))
+
+
+class ReminderScheduler:
+    """Schedules periodic reminder pulses from a monotonic clock.
+
+    Plain (Qt-free) so the timing logic is unit-testable with fake
+    timestamps. The countdown resets when the interval changes.
+    """
+
+    def __init__(self, pulse_seconds=PULSE_SECONDS, period_seconds=PULSE_PERIOD_SECONDS):
+        self.pulse_seconds = pulse_seconds
+        self.period_seconds = period_seconds
+        self._next_due = None
+        self._pulse_start = None
+        self._interval = None
+
+    @property
+    def pulsing(self):
+        return self._pulse_start is not None
+
+    def poll(self, now, enabled, interval_seconds):
+        """Return pulse level 0..1 for time `now` (monotonic seconds)."""
+        if not enabled or interval_seconds <= 0:
+            self._pulse_start = None
+            self._next_due = None
+            self._interval = None
+            return 0.0
+        if self._interval != interval_seconds:
+            self._interval = interval_seconds
+            self._next_due = now + interval_seconds
+            self._pulse_start = None
+        if self._pulse_start is not None:
+            if now < self._pulse_start + self.pulse_seconds:
+                return pulse_factor(now - self._pulse_start,
+                                    self.pulse_seconds, self.period_seconds)
+            self._pulse_start = None
+            due = self._next_due if self._next_due is not None else now + interval_seconds
+            while due <= now:
+                due += interval_seconds
+            self._next_due = due
+        if self._next_due is None:
+            self._next_due = now + interval_seconds
+            return 0.0
+        if now >= self._next_due:
+            self._pulse_start = now
+            return 0.0
+        return 0.0
+
+
 def layer_shell_plugin_path():
     plugins = QLibraryInfo.path(QLibraryInfo.LibraryPath.PluginsPath)
     return Path(plugins) / "wayland-shell-integration" / "liblayer-shell.so"
@@ -229,6 +308,7 @@ class ClockState(QObject):
         super().__init__(parent)
         self._time_text = "--:--"
         self._opacity = DEFAULT_CONFIG["opacity_percent"] / 100.0
+        self._pulse_level = 0.0
         self._show_background = DEFAULT_CONFIG["show_background"]
         # Mouse-drag state (layer backend). Dragging needs pointer
         # events, so it only works with click-through off.
@@ -268,6 +348,20 @@ class ClockState(QObject):
             self.opacityChanged.emit()
 
     opacity = Property(float, get_opacity, set_opacity, notify=opacityChanged)
+
+    pulseLevelChanged = Signal()
+
+    def get_pulse_level(self):
+        return self._pulse_level
+
+    def set_pulse_level(self, value):
+        value = max(0.0, min(1.0, float(value)))
+        if value != self._pulse_level:
+            self._pulse_level = value
+            self.pulseLevelChanged.emit()
+
+    pulseLevel = Property(float, get_pulse_level, set_pulse_level,
+                          notify=pulseLevelChanged)
 
     def get_show_background(self):
         return self._show_background
@@ -483,6 +577,42 @@ class LiveConfig(QObject):
             self._next_restart_at = now + backoff
 
 
+class PulseController(QObject):
+    """Drives reminder pulses from the live config.
+
+    `apply_pulse(effective_opacity, pulse_level)` is backend-specific
+    (QML state vs X11 widget). The 1 Hz clock tick calls `tick()` to
+    notice due reminders; during a pulse a 50 ms timer animates.
+    """
+
+    def __init__(self, live, apply_pulse, parent=None):
+        super().__init__(parent)
+        self._live = live
+        self._apply = apply_pulse
+        self._scheduler = ReminderScheduler()
+        self._timer = QTimer(self)
+        self._timer.setInterval(50)
+        self._timer.timeout.connect(lambda: self._update())
+
+    def tick(self):
+        self._update()
+
+    def _update(self, now=None):
+        if now is None:
+            now = time.monotonic()
+        cfg = self._live.current
+        pulse = self._scheduler.poll(
+            now, cfg.get("reminders_enabled", False),
+            cfg.get("reminder_minutes", 25) * 60)
+        base = cfg["opacity_percent"] / 100.0
+        self._apply(effective_opacity(base, pulse), pulse)
+        if self._scheduler.pulsing:
+            if not self._timer.isActive():
+                self._timer.start()
+        else:
+            self._timer.stop()
+
+
 _CLOCK_LOCK = None  # QLockFile held by clock mode, see main()
 
 
@@ -640,7 +770,8 @@ __MARGINS__
         Text {
             anchors.centerIn: parent
             text: clock.timeText
-            color: Qt.rgba(1, 1, 1, clock.opacity)
+            color: Qt.rgba(1.0, 1.0 - 0.25 * clock.pulseLevel,
+                           1.0 - 0.75 * clock.pulseLevel, clock.opacity)
             font.family: "monospace"
             font.pixelSize: __FONT_SIZE__
             font.bold: true
@@ -705,9 +836,14 @@ def run_clock_layer(cfg):
         state.set_drag_context(lambda: live.current,
                                avail.width(), avail.height(), win_w, win_h)
 
+    pulse = PulseController(
+        live, lambda eff, level: (state.set_opacity(eff),
+                                  state.set_pulse_level(level)))
+
     def tick():
         state.set_time_text(format_time(datetime.now(), live.current["use_24h"],
                                         live.current["show_seconds"]))
+        pulse.tick()
 
     def apply_live():
         state.set_opacity(live.current["opacity_percent"] / 100.0)
@@ -743,6 +879,8 @@ class X11Clock(QWidget):
         super().__init__()
         self._cfg = dict(cfg)
         self._text = "--:--"
+        self._pulse_opacity = None
+        self._pulse_level = 0.0
         self._drag_offset = None
         self._drag_start = None
         self.on_position_changed = None  # callable(global_top_left) after a drag
@@ -785,13 +923,19 @@ class X11Clock(QWidget):
         self._cfg = dict(cfg)
         self.update()
 
+    def set_pulse(self, effective_opacity, pulse_level):
+        self._pulse_opacity = effective_opacity
+        self._pulse_level = pulse_level
+        self.update()
+
     def set_time_text(self, text):
         if text != self._text:
             self._text = text
             self.update()
 
     def paintEvent(self, event):  # noqa: N802 (Qt naming)
-        opacity = self._cfg["opacity_percent"] / 100.0
+        opacity = (self._pulse_opacity if self._pulse_opacity is not None
+                   else self._cfg["opacity_percent"] / 100.0)
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         rect = self.rect()
@@ -799,7 +943,8 @@ class X11Clock(QWidget):
             painter.setPen(QPen(QColor(255, 255, 255, int(255 * 0.35 * opacity))))
             painter.setBrush(QColor(13, 13, 20, int(255 * _clock_background_alpha(opacity))))
             painter.drawRoundedRect(1, 1, rect.width() - 2, rect.height() - 2, 12, 12)
-        painter.setPen(QColor(255, 255, 255, int(255 * opacity)))
+        red, green, blue = pulse_text_color(self._pulse_level)
+        painter.setPen(QColor(red, green, blue, int(255 * opacity)))
         painter.setFont(_font_for(self._cfg["font_size"]))
         painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, self._text)
         painter.end()
@@ -844,9 +989,12 @@ def run_clock_x11(cfg):
 
     widget.on_position_changed = persist_dragged_position
 
+    pulse = PulseController(live, widget.set_pulse)
+
     def tick():
         widget.set_time_text(format_time(datetime.now(), live.current["use_24h"],
                                          live.current["show_seconds"]))
+        pulse.tick()
 
     def apply_live():
         widget.set_live_config(live.current)
@@ -921,6 +1069,12 @@ class SettingsDialog(QWidget):
         self.seconds_box = QCheckBox("Show s&econds")
         self.click_box = QCheckBox("&Click-through (mouse clicks pass through the clock)")
         self.background_box = QCheckBox("Show &background frame")
+        self.reminder_box = QCheckBox("Pulse &reminders every")
+        self.reminder_spin = QSpinBox()
+        self.reminder_spin.setRange(1, 240)
+        self.reminder_spin.setSuffix(" min")
+        self.reminder_spin.setAccessibleName("Reminder interval")
+        self.reminder_spin.setKeyboardTracking(False)
 
         # Explicit labels (instead of addRow text) so each label's buddy
         # is the field itself - notably the slider, not its row container -
@@ -939,6 +1093,8 @@ class SettingsDialog(QWidget):
         pos_y_text.setBuddy(self.pos_y_spin)
         font_text = QLabel("&Font size")
         font_text.setBuddy(self.font_spin)
+        interval_text = QLabel("&Interval")
+        interval_text.setBuddy(self.reminder_spin)
         self._corner_label = corner_text
         self._margin_label = margin_text
         self._pos_x_label = pos_x_text
@@ -956,11 +1112,15 @@ class SettingsDialog(QWidget):
         form.addRow(self.seconds_box)
         form.addRow(self.click_box)
         form.addRow(self.background_box)
+        form.addRow(self.reminder_box)
+        form.addRow(interval_text, self.reminder_spin)
 
         note = QLabel("Settings save automatically as you change them. "
                       "Opacity and format apply immediately. "
                       "Position, corner, margin, font size and click-through "
-                      "restart the overlay automatically.")
+                      "restart the overlay automatically. "
+                      "Pulse reminders brighten the clock for a few "
+                      "seconds at your interval.")
         note.setWordWrap(True)
 
         # One-line status for save feedback; reserve its height up front
@@ -984,7 +1144,8 @@ class SettingsDialog(QWidget):
         tab_chain = [self.opacity_slider, self.position_box, self.corner_box,
                      self.margin_spin, self.pos_x_spin, self.pos_y_spin,
                      self.font_spin, self.use24_box, self.seconds_box,
-                     self.click_box, self.background_box, close_button]
+                     self.click_box, self.background_box, self.reminder_box,
+                     self.reminder_spin, close_button]
         for first, second in zip(tab_chain, tab_chain[1:]):
             self.setTabOrder(first, second)
 
@@ -1027,6 +1188,13 @@ class SettingsDialog(QWidget):
         self.click_box.toggled.connect(lambda on: self._apply("click_through", on))
         self.background_box.toggled.connect(
             lambda on: self._apply("show_background", on))
+        self.reminder_box.toggled.connect(self._reminder_toggled)
+        self.reminder_spin.valueChanged.connect(
+            lambda v: self._apply("reminder_minutes", v))
+
+    def _reminder_toggled(self, on):
+        self.reminder_spin.setEnabled(on)
+        self._apply("reminders_enabled", on)
 
     def _position_mode_changed(self, index):
         mode = POSITION_MODES[index]
@@ -1088,7 +1256,8 @@ class SettingsDialog(QWidget):
         widgets = [self.opacity_slider, self.position_box, self.corner_box,
                    self.margin_spin, self.pos_x_spin, self.pos_y_spin,
                    self.font_spin, self.use24_box, self.seconds_box,
-                   self.click_box, self.background_box]
+                   self.click_box, self.background_box, self.reminder_box,
+                   self.reminder_spin]
         for widget in widgets:
             widget.blockSignals(True)
         try:
@@ -1105,10 +1274,13 @@ class SettingsDialog(QWidget):
             self.seconds_box.setChecked(self._cfg["show_seconds"])
             self.click_box.setChecked(self._cfg["click_through"])
             self.background_box.setChecked(self._cfg["show_background"])
+            self.reminder_box.setChecked(self._cfg["reminders_enabled"])
+            self.reminder_spin.setValue(self._cfg["reminder_minutes"])
         finally:
             for widget in widgets:
                 widget.blockSignals(False)
         self._update_position_enabled(self._cfg["position_mode"])
+        self.reminder_spin.setEnabled(self._cfg["reminders_enabled"])
         self.status_label.setText("")
 
     def keyPressEvent(self, event):  # noqa: N802 (Qt naming)

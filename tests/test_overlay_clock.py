@@ -423,6 +423,75 @@ class TickDelayTests(unittest.TestCase):
         self.assertEqual(oc._next_tick_delay_ms(moment, False), 55750)
 
 
+class ReminderTests(unittest.TestCase):
+    def test_pulse_factor_curve(self):
+        self.assertEqual(oc.pulse_factor(-1), 0.0)
+        self.assertAlmostEqual(oc.pulse_factor(0.0), 0.0)
+        self.assertAlmostEqual(oc.pulse_factor(0.8), 1.0)   # first peak
+        self.assertAlmostEqual(oc.pulse_factor(1.6), 0.0)   # back to base
+        self.assertEqual(oc.pulse_factor(10.0), 0.0)        # pulse over
+
+    def test_effective_opacity_and_color(self):
+        self.assertAlmostEqual(oc.effective_opacity(0.35, 0.0), 0.35)
+        self.assertAlmostEqual(oc.effective_opacity(0.35, 1.0), 1.0)
+        self.assertAlmostEqual(oc.effective_opacity(0.35, 0.5), 0.675)
+        self.assertEqual(oc.pulse_text_color(0.0), (255, 255, 255))
+        self.assertEqual(oc.pulse_text_color(1.0), (255, 191, 64))
+
+    def test_scheduler_disabled_never_pulses(self):
+        sched = oc.ReminderScheduler()
+        self.assertEqual(sched.poll(1000.0, False, 60), 0.0)
+        self.assertFalse(sched.pulsing)
+
+    def test_scheduler_pulse_lifecycle(self):
+        sched = oc.ReminderScheduler(pulse_seconds=10, period_seconds=1.6)
+        self.assertEqual(sched.poll(1000.0, True, 60), 0.0)   # due at 1060
+        self.assertEqual(sched.poll(1059.0, True, 60), 0.0)
+        sched.poll(1060.0, True, 60)                            # pulse starts
+        self.assertTrue(sched.pulsing)
+        self.assertAlmostEqual(sched.poll(1060.8, True, 60), 1.0)
+        self.assertEqual(sched.poll(1071.0, True, 60), 0.0)    # pulse over
+        self.assertFalse(sched.pulsing)
+        self.assertEqual(sched.poll(1119.0, True, 60), 0.0)    # next due 1120
+        sched.poll(1120.0, True, 60)
+        self.assertTrue(sched.pulsing)
+
+    def test_scheduler_interval_change_resets_countdown(self):
+        sched = oc.ReminderScheduler()
+        sched.poll(1000.0, True, 60)
+        sched.poll(1030.0, True, 120)  # reset: due at 1150, not 1060
+        self.assertEqual(sched.poll(1060.0, True, 120), 0.0)
+        self.assertFalse(sched.pulsing)
+
+    def test_reminder_config_validation(self):
+        self.assertEqual(oc.validate_config({})["reminder_minutes"], 25)
+        self.assertFalse(oc.validate_config({})["reminders_enabled"])
+        self.assertEqual(oc.validate_config({"reminder_minutes": "abc"})["reminder_minutes"], 25)
+        self.assertEqual(oc.validate_config({"reminder_minutes": 0})["reminder_minutes"], 1)
+        self.assertEqual(oc.validate_config({"reminder_minutes": 999})["reminder_minutes"], 240)
+        self.assertTrue(oc.validate_config({"reminders_enabled": "true"})["reminders_enabled"])
+
+    def test_pulse_controller_drives_apply(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "overlayclock.conf"
+            cfg = oc.validate_config(dict(oc.DEFAULT_CONFIG, opacity_percent=35,
+                                          reminders_enabled=True, reminder_minutes=1))
+            oc.save_config(cfg, path)
+            live = oc.LiveConfig(cfg, path=path)
+            applied = []
+            controller = oc.PulseController(
+                live, lambda eff, level: applied.append((eff, level)))
+            controller._update(now=1000.0)
+            self.assertEqual(applied[-1], (0.35, 0.0))
+            controller._update(now=1060.0)   # pulse starts (factor 0)
+            self.assertTrue(controller._scheduler.pulsing)
+            controller._update(now=1060.8)   # peak
+            self.assertEqual(applied[-1], (1.0, 1.0))
+            controller._update(now=1075.0)   # pulse over, back to base
+            self.assertEqual(applied[-1], (0.35, 0.0))
+            self.assertFalse(controller._scheduler.pulsing)
+
+
 class BackgroundAlphaTests(unittest.TestCase):
     def test_alpha_curve(self):
         self.assertAlmostEqual(oc._clock_background_alpha(0.0), 0.30)
@@ -433,6 +502,7 @@ class BackgroundAlphaTests(unittest.TestCase):
         qml = oc._layer_qml(dict(oc.DEFAULT_CONFIG))
         self.assertIn("Math.min(0.85, 0.30 + 0.80 * clock.opacity)", qml)
         self.assertIn("visible: clock.showBackground", qml)
+        self.assertIn("clock.pulseLevel", qml)
 
 
 class X11PlacementTests(unittest.TestCase):
@@ -498,6 +568,19 @@ class SettingsDialogPathTests(unittest.TestCase):
             self.assertEqual(saved["position_y"], 150)
             self.assertTrue(dialog.pos_x_spin.isEnabled())
             self.assertFalse(dialog.corner_box.isEnabled())
+
+    def test_dialog_reminder_controls_write_config(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "overlayclock.conf"
+            dialog = oc.SettingsDialog(path=str(path))
+            self.assertFalse(dialog.reminder_box.isChecked())  # default off
+            self.assertFalse(dialog.reminder_spin.isEnabled())
+            dialog.reminder_box.setChecked(True)
+            dialog.reminder_spin.setValue(45)
+            dialog._flush_pending()
+            saved = oc.load_config(path)
+            self.assertTrue(saved["reminders_enabled"])
+            self.assertEqual(saved["reminder_minutes"], 45)
 
     def test_dialog_apply_preserves_externally_saved_keys(self):
         with tempfile.TemporaryDirectory() as tmp:

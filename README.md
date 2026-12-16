@@ -60,6 +60,12 @@ command always work either way.
 Turn off **Show background frame** to hide the pill and border and
 show only the time digits (with whatever transparency you set).
 
+To limit how long you spend at the PC, enable **Pulse reminders**
+and set an interval (1 to 240 minutes, default 25). At each
+interval the clock brightens and warms in colour for about
+10 seconds as a gentle cue to take a break. Reminders are off by
+default and apply without restarting the overlay.
+
 For free placement, set **Position** to **Custom (X/Y)** and enter
 exact X/Y coordinates in pixels from the top-left of the primary
 screen. Values are clamped so the clock stays fully on-screen. The
