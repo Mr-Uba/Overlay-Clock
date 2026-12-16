@@ -49,12 +49,14 @@ class ConfigTests(unittest.TestCase):
     def test_invalid_values_fall_back_per_key(self):
         cfg = oc.validate_config({"corner": "middle", "margin": "lots",
                                   "font_size": -3, "use_24h": "false",
-                                  "show_seconds": 0, "opacity_percent": 33})
+                                  "show_seconds": 0, "opacity_percent": 33,
+                                  "show_background": "false"})
         self.assertEqual(cfg["corner"], "top-right")
         self.assertEqual(cfg["margin"], oc.DEFAULT_CONFIG["margin"])
         self.assertEqual(cfg["font_size"], 12)  # clamped, not defaulted
         self.assertFalse(cfg["use_24h"])
         self.assertFalse(cfg["show_seconds"])
+        self.assertFalse(cfg["show_background"])
         self.assertEqual(cfg["opacity_percent"], 33)
 
     def test_malformed_ini_yields_defaults(self):
@@ -162,6 +164,16 @@ class ClockStateTests(unittest.TestCase):
         state.set_opacity(-1.0)
         self.assertEqual(seen, [1.0, 0.0])
 
+    def test_show_background_notifies_on_change_only(self):
+        state = oc.ClockState()
+        self.assertTrue(state.showBackground)  # default on
+        seen = []
+        state.showBackgroundChanged.connect(lambda: seen.append(state.showBackground))
+        state.set_show_background(False)
+        state.set_show_background(False)
+        state.set_show_background(True)
+        self.assertEqual(seen, [False, True])
+
     def test_time_text_notifies_on_change_only(self):
         state = oc.ClockState()
         seen = []
@@ -191,6 +203,17 @@ class LiveConfigTests(unittest.TestCase):
             self.assertEqual(events["live"], [True])
             self.assertEqual(events["restart"], [])
             self.assertEqual(watcher.current["opacity_percent"], 15)
+
+    def test_background_toggle_is_live_not_restart(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            watcher, path, events = self._watcher(tmp)
+            cfg = oc.load_config(path)
+            cfg["show_background"] = False
+            oc.save_config(cfg, path)
+            watcher.poll()
+            self.assertEqual(events["live"], [True])
+            self.assertEqual(events["restart"], [])
+            self.assertFalse(watcher.current["show_background"])
 
     def test_corner_change_requests_restart(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -281,6 +304,7 @@ class BackgroundAlphaTests(unittest.TestCase):
     def test_qml_uses_same_formula(self):
         qml = oc._layer_qml(dict(oc.DEFAULT_CONFIG))
         self.assertIn("Math.min(0.85, 0.30 + 0.80 * clock.opacity)", qml)
+        self.assertIn("visible: clock.showBackground", qml)
 
 
 class SettingsDialogPathTests(unittest.TestCase):
@@ -302,6 +326,15 @@ class SettingsDialogPathTests(unittest.TestCase):
             dialog.opacity_slider.setValue(80)
             dialog._flush_pending()
             self.assertEqual(oc.load_config(path)["opacity_percent"], 80)
+
+    def test_dialog_background_checkbox_writes_config(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "overlayclock.conf"
+            dialog = oc.SettingsDialog(path=str(path))
+            self.assertTrue(dialog.background_box.isChecked())  # default on
+            dialog.background_box.setChecked(False)
+            dialog._flush_pending()
+            self.assertFalse(oc.load_config(path)["show_background"])
 
     def test_dialog_apply_preserves_externally_saved_keys(self):
         with tempfile.TemporaryDirectory() as tmp:

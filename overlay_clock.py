@@ -47,6 +47,7 @@ DEFAULT_CONFIG = {
     "use_24h": True,
     "show_seconds": True,
     "click_through": True,
+    "show_background": True,
 }
 
 # Corner name -> (QML anchor flag expression, anchored edge names)
@@ -88,7 +89,7 @@ def validate_config(raw):
         cfg["corner"] = raw["corner"]
     cfg["margin"] = _clamp_int(raw.get("margin", cfg["margin"]), 0, 500, DEFAULT_CONFIG["margin"])
     cfg["font_size"] = _clamp_int(raw.get("font_size", cfg["font_size"]), 12, 200, DEFAULT_CONFIG["font_size"])
-    for key in ("use_24h", "show_seconds", "click_through"):
+    for key in ("use_24h", "show_seconds", "click_through", "show_background"):
         if key in raw:
             value = raw[key]
             if isinstance(value, bool):
@@ -192,11 +193,13 @@ def choose_backend(preference="auto", environ=None, plugin_exists=None):
 class ClockState(QObject):
     timeTextChanged = Signal()
     opacityChanged = Signal()
+    showBackgroundChanged = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self._time_text = "--:--"
         self._opacity = DEFAULT_CONFIG["opacity_percent"] / 100.0
+        self._show_background = DEFAULT_CONFIG["show_background"]
 
     def get_time_text(self):
         return self._time_text
@@ -218,6 +221,18 @@ class ClockState(QObject):
             self.opacityChanged.emit()
 
     opacity = Property(float, get_opacity, set_opacity, notify=opacityChanged)
+
+    def get_show_background(self):
+        return self._show_background
+
+    def set_show_background(self, value):
+        value = bool(value)
+        if value != self._show_background:
+            self._show_background = value
+            self.showBackgroundChanged.emit()
+
+    showBackground = Property(bool, get_show_background, set_show_background,
+                              notify=showBackgroundChanged)
 
 
 class RestartBudget:
@@ -448,18 +463,19 @@ __MARGINS__
     Rectangle {
         anchors.fill: parent
         radius: 12
+        visible: clock.showBackground
         color: Qt.rgba(0.05, 0.05, 0.08, Math.min(0.85, 0.30 + 0.80 * clock.opacity))
         border.color: Qt.rgba(1, 1, 1, 0.35 * clock.opacity)
         border.width: 1
+    }
 
-        Text {
-            anchors.centerIn: parent
-            text: clock.timeText
-            color: Qt.rgba(1, 1, 1, clock.opacity)
-            font.family: "monospace"
-            font.pixelSize: __FONT_SIZE__
-            font.bold: true
-        }
+    Text {
+        anchors.centerIn: parent
+        text: clock.timeText
+        color: Qt.rgba(1, 1, 1, clock.opacity)
+        font.family: "monospace"
+        font.pixelSize: __FONT_SIZE__
+        font.bold: true
     }
 }
 """
@@ -489,6 +505,7 @@ def run_clock_layer(cfg):
     live = LiveConfig(cfg)
     state = ClockState()
     state.set_opacity(live.current["opacity_percent"] / 100.0)
+    state.set_show_background(live.current["show_background"])
 
     def tick():
         state.set_time_text(format_time(datetime.now(), live.current["use_24h"],
@@ -496,6 +513,7 @@ def run_clock_layer(cfg):
 
     def apply_live():
         state.set_opacity(live.current["opacity_percent"] / 100.0)
+        state.set_show_background(live.current["show_background"])
         tick()
 
     # Click-through is baked into the QML flags at startup; changes to
@@ -573,9 +591,10 @@ class X11Clock(QWidget):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         rect = self.rect()
-        painter.setPen(QPen(QColor(255, 255, 255, int(255 * 0.35 * opacity))))
-        painter.setBrush(QColor(13, 13, 20, int(255 * _clock_background_alpha(opacity))))
-        painter.drawRoundedRect(1, 1, rect.width() - 2, rect.height() - 2, 12, 12)
+        if self._cfg["show_background"]:
+            painter.setPen(QPen(QColor(255, 255, 255, int(255 * 0.35 * opacity))))
+            painter.setBrush(QColor(13, 13, 20, int(255 * _clock_background_alpha(opacity))))
+            painter.drawRoundedRect(1, 1, rect.width() - 2, rect.height() - 2, 12, 12)
         painter.setPen(QColor(255, 255, 255, int(255 * opacity)))
         painter.setFont(_font_for(self._cfg["font_size"]))
         painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, self._text)
@@ -661,6 +680,7 @@ class SettingsDialog(QWidget):
         self.use24_box = QCheckBox("24-&hour format")
         self.seconds_box = QCheckBox("Show s&econds")
         self.click_box = QCheckBox("&Click-through (mouse clicks pass through the clock)")
+        self.background_box = QCheckBox("Show &background frame")
 
         # Explicit labels (instead of addRow text) so each label's buddy
         # is the field itself - notably the slider, not its row container -
@@ -682,6 +702,7 @@ class SettingsDialog(QWidget):
         form.addRow(self.use24_box)
         form.addRow(self.seconds_box)
         form.addRow(self.click_box)
+        form.addRow(self.background_box)
 
         note = QLabel("Settings save automatically as you change them. "
                       "Opacity and format apply immediately. "
@@ -709,7 +730,7 @@ class SettingsDialog(QWidget):
 
         tab_chain = [self.opacity_slider, self.corner_box, self.margin_spin,
                      self.font_spin, self.use24_box, self.seconds_box,
-                     self.click_box, close_button]
+                     self.click_box, self.background_box, close_button]
         for first, second in zip(tab_chain, tab_chain[1:]):
             self.setTabOrder(first, second)
 
@@ -745,6 +766,8 @@ class SettingsDialog(QWidget):
         self.use24_box.toggled.connect(lambda on: self._apply("use_24h", on))
         self.seconds_box.toggled.connect(lambda on: self._apply("show_seconds", on))
         self.click_box.toggled.connect(lambda on: self._apply("click_through", on))
+        self.background_box.toggled.connect(
+            lambda on: self._apply("show_background", on))
 
     def _apply(self, key, value):
         # Queue the change; _flush_pending persists it after a short
@@ -788,7 +811,8 @@ class SettingsDialog(QWidget):
         """Re-read config from disk without triggering write-back signals."""
         self._cfg = load_config(self._path)
         widgets = [self.opacity_slider, self.corner_box, self.margin_spin,
-                   self.font_spin, self.use24_box, self.seconds_box, self.click_box]
+                   self.font_spin, self.use24_box, self.seconds_box,
+                   self.click_box, self.background_box]
         for widget in widgets:
             widget.blockSignals(True)
         try:
@@ -800,6 +824,7 @@ class SettingsDialog(QWidget):
             self.use24_box.setChecked(self._cfg["use_24h"])
             self.seconds_box.setChecked(self._cfg["show_seconds"])
             self.click_box.setChecked(self._cfg["click_through"])
+            self.background_box.setChecked(self._cfg["show_background"])
         finally:
             for widget in widgets:
                 widget.blockSignals(False)

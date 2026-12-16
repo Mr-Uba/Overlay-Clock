@@ -46,7 +46,8 @@ double-click it or use its menu for Settings, Restart overlay, Quit.
 Config is stored in `~/.config/overlayclock/overlayclock.conf`.
 The clock checks the file every second:
 
-- **Opacity, 24-hour format, show seconds** apply immediately.
+- **Opacity, 24-hour format, show seconds, background frame** apply
+  immediately.
 - **Corner, margin, font size, click-through** restart the clock
   process automatically when changed (they are baked into the
   layer-shell surface at creation).
@@ -55,6 +56,9 @@ Click-through is on by default, so mouse clicks pass through the
 clock to the windows below it. Turn it off in Settings if you want
 to interact with the clock surface; the tray and the `settings`
 command always work either way.
+
+Turn off **Show background frame** to hide the pill and border and
+show only the time digits (with whatever transparency you set).
 
 ## How it works
 
