@@ -1,0 +1,26 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.Python
+.pytest_cache/
+.coverage
+htmlcov/
+.venv/
+venv/
+env/
+
+# Overlay Clock local/runtime files
+skill-finder-plans/
+*.log
+*.lock
+*.tmp
+overlayclock.conf
+overlayclock.lock
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+*~
+*.swp

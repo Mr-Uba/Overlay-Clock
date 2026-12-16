@@ -1,0 +1,245 @@
+"""Offscreen tests for overlay_clock.
+
+Run with:  QT_QPA_PLATFORM=offscreen python3 -m unittest discover -s tests -v
+"""
+
+import os
+import sys
+import tempfile
+import unittest
+from datetime import datetime
+from pathlib import Path
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+import overlay_clock as oc  # noqa: E402
+from PySide6.QtWidgets import QApplication  # noqa: E402
+
+_app = None
+
+
+def setUpModule():
+    global _app
+    _app = QApplication.instance() or QApplication([sys.argv[0]])
+
+
+class ConfigTests(unittest.TestCase):
+    def test_missing_file_yields_defaults(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = oc.load_config(Path(tmp) / "does-not-exist.conf")
+        self.assertEqual(cfg, oc.DEFAULT_CONFIG)
+        self.assertEqual(cfg["opacity_percent"], 50)  # half-transparent default
+
+    def test_save_load_roundtrip(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "sub" / "overlayclock.conf"
+            wanted = dict(oc.DEFAULT_CONFIG, opacity_percent=80, corner="bottom-left",
+                          margin=24, font_size=64, use_24h=False,
+                          show_seconds=False, click_through=True)
+            oc.save_config(wanted, path)
+            self.assertEqual(oc.load_config(path), wanted)
+
+    def test_opacity_is_clamped(self):
+        self.assertEqual(oc.clamp_opacity_percent(5), 10)
+        self.assertEqual(oc.clamp_opacity_percent(250), 100)
+        self.assertEqual(oc.clamp_opacity_percent("abc"), 50)
+        self.assertEqual(oc.clamp_opacity_percent(None), 50)
+
+    def test_invalid_values_fall_back_per_key(self):
+        cfg = oc.validate_config({"corner": "middle", "margin": "lots",
+                                  "font_size": -3, "use_24h": "false",
+                                  "show_seconds": 0, "opacity_percent": 33})
+        self.assertEqual(cfg["corner"], "top-right")
+        self.assertEqual(cfg["margin"], oc.DEFAULT_CONFIG["margin"])
+        self.assertEqual(cfg["font_size"], 12)  # clamped, not defaulted
+        self.assertFalse(cfg["use_24h"])
+        self.assertFalse(cfg["show_seconds"])
+        self.assertEqual(cfg["opacity_percent"], 33)
+
+    def test_malformed_ini_yields_defaults(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "bad.conf"
+            path.write_text("this is not an ini file [[[", encoding="utf-8")
+            self.assertEqual(oc.load_config(path), oc.DEFAULT_CONFIG)
+
+    def test_atomic_save_leaves_no_tmp_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "overlayclock.conf"
+            oc.save_config(dict(oc.DEFAULT_CONFIG, opacity_percent=33), path)
+            self.assertEqual([p.name for p in Path(tmp).iterdir()], ["overlayclock.conf"])
+            self.assertEqual(oc.load_config(path)["opacity_percent"], 33)
+
+    def test_load_config_tolerates_percent_syntax(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "overlayclock.conf"
+            path.write_text("[overlay]\nopacity_percent = %(bogus)s\n", encoding="utf-8")
+            self.assertEqual(oc.load_config(path)["opacity_percent"], 50)
+
+
+class FormatTimeTests(unittest.TestCase):
+    def test_24h_with_and_without_seconds(self):
+        moment = datetime(2026, 12, 16, 17, 39, 4)
+        self.assertEqual(oc.format_time(moment, True, True), "17:39:04")
+        self.assertEqual(oc.format_time(moment, True, False), "17:39")
+
+    def test_12h_strips_leading_zero(self):
+        moment = datetime(2026, 12, 16, 7, 5, 9)
+        self.assertEqual(oc.format_time(moment, False, True), "7:05:09 AM")
+        self.assertEqual(oc.format_time(moment, False, False), "7:05 AM")
+
+    def test_12h_midnight_and_noon(self):
+        self.assertEqual(oc.format_time(datetime(2026, 1, 1, 0, 5), False, False), "12:05 AM")
+        self.assertEqual(oc.format_time(datetime(2026, 1, 1, 12, 5), False, False), "12:05 PM")
+
+
+class BackendTests(unittest.TestCase):
+    def test_explicit_preference_wins(self):
+        self.assertEqual(oc.choose_backend("x11", environ={}, plugin_exists=lambda: True), "x11")
+        self.assertEqual(oc.choose_backend("layer", environ={}, plugin_exists=lambda: False), "layer")
+
+    def test_auto_on_wayland_with_plugin_uses_layer(self):
+        env = {"WAYLAND_DISPLAY": "wayland-1"}
+        self.assertEqual(oc.choose_backend("auto", env, lambda: True), "layer")
+
+    def test_auto_falls_back_to_x11(self):
+        self.assertEqual(oc.choose_backend("auto", {"WAYLAND_DISPLAY": "wayland-1"}, lambda: False), "x11")
+        self.assertEqual(oc.choose_backend("auto", {}, lambda: True), "x11")
+
+
+class CornerQmlTests(unittest.TestCase):
+    def test_every_corner_maps_to_two_edges(self):
+        expected = {
+            "top-right": ("AnchorTop", "AnchorRight"),
+            "top-left": ("AnchorTop", "AnchorLeft"),
+            "bottom-right": ("AnchorBottom", "AnchorRight"),
+            "bottom-left": ("AnchorBottom", "AnchorLeft"),
+        }
+        for corner, (v_flag, h_flag) in expected.items():
+            expr, sides = oc.CORNER_QML[corner]
+            self.assertIn(v_flag, expr, corner)
+            self.assertIn(h_flag, expr, corner)
+            self.assertEqual(len(sides), 2, corner)
+
+    def test_layer_qml_for_bottom_left_click_through(self):
+        cfg = dict(oc.DEFAULT_CONFIG, corner="bottom-left", margin=20, click_through=True)
+        qml = oc._layer_qml(cfg)
+        self.assertIn("LayerOverlay", qml)
+        self.assertIn("AnchorBottom", qml)
+        self.assertIn("AnchorLeft", qml)
+        self.assertIn("margins.bottom: 20", qml)
+        self.assertIn("margins.left: 20", qml)
+        self.assertIn("margins.top: 0", qml)
+        self.assertIn("WindowTransparentForInput", qml)
+        self.assertIn("KeyboardInteractivityNone", qml)
+        self.assertIn('"overlay-clock"', qml)
+
+    def test_layer_qml_default_is_not_click_through(self):
+        qml = oc._layer_qml(dict(oc.DEFAULT_CONFIG))
+        self.assertNotIn("WindowTransparentForInput", qml)
+        self.assertIn("margins.top: 12", qml)
+        self.assertIn("margins.right: 12", qml)
+
+
+class EstimateSizeTests(unittest.TestCase):
+    def test_size_fits_longest_format(self):
+        width, height = oc.estimate_clock_size(42, lambda text: len(text) * 10)
+        self.assertEqual(width, len("12:59:59 PM") * 10 + 48)
+        self.assertEqual(height, 42 + 36)
+
+
+class ClockStateTests(unittest.TestCase):
+    def test_opacity_is_clamped_and_notifies(self):
+        state = oc.ClockState()
+        seen = []
+        state.opacityChanged.connect(lambda: seen.append(state.opacity))
+        state.set_opacity(2.0)
+        state.set_opacity(-1.0)
+        self.assertEqual(seen, [1.0, 0.0])
+
+    def test_time_text_notifies_on_change_only(self):
+        state = oc.ClockState()
+        seen = []
+        state.timeTextChanged.connect(lambda: seen.append(state.timeText))
+        state.set_time_text("17:39:04")
+        state.set_time_text("17:39:04")
+        self.assertEqual(seen, ["17:39:04"])
+
+
+class LiveConfigTests(unittest.TestCase):
+    def _watcher(self, tmp):
+        path = Path(tmp) / "overlayclock.conf"
+        oc.save_config(dict(oc.DEFAULT_CONFIG), path)
+        watcher = oc.LiveConfig(oc.load_config(path), path=path)
+        events = {"live": [], "restart": []}
+        watcher.liveChanged.connect(lambda: events["live"].append(True))
+        watcher.restartRequested.connect(lambda: events["restart"].append(True))
+        return watcher, path, events
+
+    def test_opacity_only_change_is_live(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            watcher, path, events = self._watcher(tmp)
+            cfg = oc.load_config(path)
+            cfg["opacity_percent"] = 15
+            oc.save_config(cfg, path)
+            watcher.poll()
+            self.assertEqual(events["live"], [True])
+            self.assertEqual(events["restart"], [])
+            self.assertEqual(watcher.current["opacity_percent"], 15)
+
+    def test_corner_change_requests_restart(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            watcher, path, events = self._watcher(tmp)
+            cfg = oc.load_config(path)
+            cfg["corner"] = "bottom-right"
+            oc.save_config(cfg, path)
+            watcher.poll()
+            self.assertEqual(events["restart"], [True])
+            self.assertEqual(events["live"], [])
+            # A successful restart (execve) never returns from poll();
+            # the in-process test path returns, so current must revert
+            # and the next poll must emit again (retry semantics).
+            self.assertEqual(watcher.current["corner"], "top-right")
+            watcher.poll()
+            self.assertEqual(events["restart"], [True, True])
+
+    def test_no_change_emits_nothing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            watcher, path, events = self._watcher(tmp)
+            watcher.poll()
+            self.assertEqual(events, {"live": [], "restart": []})
+
+
+class SettingsDialogPathTests(unittest.TestCase):
+    def test_dialog_writes_to_injected_config_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "overlayclock.conf"
+            dialog = oc.SettingsDialog(path=str(path))
+            dialog.opacity_slider.setValue(70)
+            self.assertEqual(dialog.opacity_label.text(), "70 %")
+            self.assertEqual(oc.load_config(path)["opacity_percent"], 70)
+
+    def test_dialog_apply_preserves_externally_saved_keys(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "overlayclock.conf"
+            dialog = oc.SettingsDialog(path=str(path))
+            oc.save_config(dict(oc.DEFAULT_CONFIG, opacity_percent=25), path)
+            dialog.margin_spin.setValue(33)
+            saved = oc.load_config(path)
+            self.assertEqual(saved["margin"], 33)
+            self.assertEqual(saved["opacity_percent"], 25)
+
+    def test_dialog_refresh_re_reads_external_changes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "overlayclock.conf"
+            dialog = oc.SettingsDialog(path=str(path))
+            wanted = dict(oc.DEFAULT_CONFIG, opacity_percent=25, corner="top-left")
+            oc.save_config(wanted, path)
+            dialog.refresh()
+            self.assertEqual(dialog.opacity_slider.value(), 25)
+            self.assertEqual(dialog.corner_box.currentIndex(),
+                             oc.CORNERS.index("top-left"))
+
+
+if __name__ == "__main__":
+    unittest.main()
